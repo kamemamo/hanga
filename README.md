@@ -12,7 +12,7 @@
 
 ## Blender で使う（Apple Silicon の Mac、Blender 4.2 以降。確かめたのは 5.3.1 だけ）
 
-1. `./addon/build.sh` で `dist/hanga-0.4.0.zip` を作る
+1. [リリース](https://github.com/kamemamo/hanga/releases)から `hanga-0.4.0.zip` を取る（ソースからは `./addon/build.sh` で `dist/` にできる）
 2. Blender のプリファレンス → エクステンションを入手 → 右上の ∨ → ディスクからインストール で、その zip を選ぶ
 3. レンダープロパティのレンダーエンジンを「Hanga（木版画）」にし、「絵具の色をそのまま出す」を押して、F12
 
@@ -70,4 +70,4 @@
 
 ## ライセンス
 
-**GPL-3.0-or-later** です（全文は [LICENSE](LICENSE)）。
+**GPL-3.0-or-later** です（全文は [LICENSE](LICENSE)）。組み込んだライブラリの表示は [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) にあります。

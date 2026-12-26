@@ -13,4 +13,8 @@ mkdir -p addon/hanga/bin dist
 # 上書きすると署名の食い違いで起動できなくなることがあるので、消してから置く
 rm -f addon/hanga/bin/hanga
 cp target/dist/release/hanga addon/hanga/bin/hanga
+# ライセンス文と、組み込んだライブラリの一覧も zip に入れる（アドオンのフォルダには残さない）
+python3 tools/licenses.py --check
+trap 'rm -f addon/hanga/LICENSE addon/hanga/THIRD_PARTY_LICENSES.md' EXIT
+cp LICENSE THIRD_PARTY_LICENSES.md addon/hanga/
 "$BLENDER" --factory-startup --command extension build --source-dir addon/hanga --output-dir dist
