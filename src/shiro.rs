@@ -1,4 +1,4 @@
-//! 白黒の木版: 真っ黒な板から始めて、光の当たる所だけを丸刀で彫り起こす。
+//! 白黒の木版: 真っ黒な板から始めて、光の当たる所だけを彫り起こす。刀は、丸刀・三角刀・平刀を使い分ける。
 //! 灰色は使わない。明るさは、彫り跡の太さと間隔だけで出す。刀の向きは、面の向きと光の向きから決める。
 
 use crate::carve::{blur, engrave, visible};
@@ -171,6 +171,36 @@ pub struct Zai {
     pub line: bool,
     /// 自分で光る強さ
     pub hikaru: f32,
+    /// 0 自動、1 丸刀、2 三角刀、3 平刀
+    pub katana: u32,
+}
+
+/// 刀ごとの彫り跡。大きさは、丸刀の幅を 1 とする
+struct Katana {
+    /// 間隔と長さ
+    gap: f32,
+    long: f32,
+    /// 暗い所と明るい所での、間隔に対する太さ
+    wide: (f32, f32),
+}
+const KATANA: [Katana; 4] = [
+    Katana { gap: 1.0, long: 1.0, wide: (0.18, 1.42) },
+    Katana { gap: 1.0, long: 1.0, wide: (0.18, 1.42) },
+    Katana { gap: 0.74, long: 1.9, wide: (0.16, 1.30) },
+    Katana { gap: 1.4, long: 0.85, wide: (0.12, 1.42) },
+];
+impl Katana {
+    /// 彫り跡の入り（u = 0）から抜き（1）までの、太さの移り変わり
+    fn shape(no: usize, u: f32) -> f32 {
+        match no {
+            // 三角刀: 入りも抜きも、鋭く細い
+            2 => (smooth(-0.03, 0.40, u) * smooth(1.02, 0.50, u)).powf(0.8),
+            // 平刀: 四角く入って、そのまま止める
+            3 => (smooth(-0.02, 0.05, u) * smooth(1.02, 0.90, u)).powf(0.4),
+            // 丸刀: 入りは丸く、抜きは細い
+            _ => (smooth(-0.05, 0.18, u) * smooth(1.03, 0.6, u)).powf(0.7),
+        }
+    }
 }
 
 pub struct Set {
@@ -178,6 +208,10 @@ pub struct Set {
     pub haba: f32,
     /// 黒の量（0〜1）
     pub kuro: f32,
+    /// 強弱: 広い面に、彫り残しの黒と、さらった白のまとまりを作る強さ
+    pub kyojaku: f32,
+    /// 手前を荒く、奥を細かく彫る強さ
+    pub enkin: f32,
     /// 影の中の明るさ
     pub kage: f32,
     pub sky: u32,
@@ -253,6 +287,8 @@ pub fn hori(
         open: f32,
         d: (f32, f32),
         part: u32,
+        katana: usize,
+        dist: f32,
     }
     let masu: Vec<Masu> = (0..gw * gh)
         .into_par_iter()
@@ -264,7 +300,7 @@ pub fn hori(
                 // 空: 横にたなびく
                 let a = (fbm(x * 0.012 + 0.5, y * 0.05, 31, 3) - fbm(x * 0.012 - 0.5, y * 0.05, 31, 3)) * 0.5;
                 let l = 1f32.hypot(a);
-                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d: (1.0 / l, a / l), part: if part < KASUMI { KASUMI } else { part } };
+                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d: (1.0 / l, a / l), part: if part < KASUMI { KASUMI } else { part }, katana: 2, dist: 0.0 };
             };
             let z = &zai[m.mat as usize];
             let eye = if v.cam.persp { m.p.unit() } else { v3(0.0, 1.0, 0.0) };
@@ -330,10 +366,17 @@ pub fn hori(
                 .or_else(|| [best.1, up, v3(1.0, 0.0, 0.0)].into_iter().map(flat).find(|d| d.len() > 0.06))
                 .unwrap_or(up)
                 .unit();
+            // 細長い物と細かい葉は三角刀、紙と光る物は平刀。道や床のように寝た面は、細長くても丸刀
+            let katana = match z.katana {
+                0 if m.a.is_some() && m.g.dot(up).abs() < 0.9 || fine(part) => 2,
+                0 if z.thin || z.hikaru > 0.0 => 3,
+                0 => 1,
+                k => k.min(3) as usize,
+            };
             let c_ = &v.cam;
             let s = if c_.persp { (c_.fx * (d.x * m.p.y - m.p.x * d.y), -c_.fy * (d.z * m.p.y - (m.p.z - c_.eye) * d.y)) } else { (c_.fx * d.x, -c_.fy * d.z) };
             let l = s.0.hypot(s.1).max(1e-9);
-            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: (s.0 / l, s.1 / l), part }
+            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: (s.0 / l, s.1 / l), part, katana, dist: v.dist(i) }
         })
         .collect();
 
@@ -372,6 +415,26 @@ pub fn hori(
         })
         .collect();
     let mut tone = tone;
+    // 広い面には、彫り残しとさらいのまとまりを作る。刀の流れに沿って伸びた形にする
+    if set.kyojaku > 0.0 {
+        let mut area: std::collections::HashMap<u32, f32> = Default::default();
+        for m in &masu {
+            *area.entry(m.part).or_default() += (step as f32 / ppm).powi(2);
+        }
+        tone.par_iter_mut().enumerate().for_each(|(k, t)| {
+            let m = &masu[k];
+            if m.part >= KASUMI || *t <= 0.0 {
+                return;
+            }
+            let i = mid(k);
+            let (x, y) = ((i % w) as f32 / ppm, (i / w) as f32 / ppm);
+            // 刀の流れに沿って何点か見て、その平均をとる
+            let n = (-3..=3).map(|j| fbm((x + m.d.0 * j as f32 * 4.0) * 0.055, (y + m.d.1 * j as f32 * 4.0) * 0.055, 131, 2)).sum::<f32>() / 7.0;
+            let big = smooth(600.0, 5000.0, area[&m.part]);
+            // 中くらいの明るさの所ほど大きく動かす。真っ黒と真っ白は動かさない
+            *t = (*t + set.kyojaku * big * (n - 0.375) * 3.4 * 4.0 * *t * (1.0 - *t)).clamp(0.0, 1.0);
+        });
+    }
     // すっかり黒くなった大きな物も、光を受けていれば、いちばん明るい所だけを細く彫って、丸みを見せる
     let mut parts: std::collections::HashMap<u32, Vec<usize>> = Default::default();
     for (k, m) in masu.iter().enumerate().filter(|(_, m)| m.part < KASUMI) {
@@ -425,8 +488,14 @@ pub fn hori(
     let cell_at = |x: f32, y: f32| (x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32).then(|| (y as usize / step) * gw + x as usize / step);
     let blank = |p: u32| p == KASUMI || p == SORA && set.sky == 0;
     // 彫り跡。升目に入れて、ほかの彫り跡に近すぎないかを調べる
-    let gap = |t: f32| set.haba * ppm * lerp(1.35, 0.92, smooth(0.05, 0.8, t));
-    let cell = set.haba * ppm * 1.5;
+    // 手前の物は荒く、奥の物は細かく彫る
+    let half = rank(masu.iter().filter(|m| m.part < KASUMI).map(|m| m.dist).collect(), 0.5).max(1e-6);
+    let size: Vec<f32> = masu
+        .iter()
+        .map(|m| KATANA[m.katana].gap * if m.part < KASUMI && v.cam.persp { (half / m.dist.max(1e-6)).powf(0.45 * set.enkin).clamp(0.7, 1.7) } else { 1.0 })
+        .collect();
+    let gap = |t: f32, g: usize| set.haba * ppm * size[g] * lerp(1.35, 0.92, smooth(0.05, 0.8, t)) * lerp(1.0, 1.25, smooth(0.8, 1.0, t));
+    let cell = set.haba * ppm * 1.35 * size.iter().copied().fold(0.5, f32::max);
     let (cw, ch) = ((w as f32 / cell) as usize + 1, (h as f32 / cell) as usize + 1);
     let mut drawn: Vec<Vec<(f32, f32, u32)>> = vec![vec![]; cw * ch];
     let clear = |drawn: &[Vec<(f32, f32, u32)>], x: f32, y: f32, part: u32, r: f32| {
@@ -441,16 +510,18 @@ pub fn hori(
     seeds.par_sort_by(|a, b| a.partial_cmp(b).unwrap());
     let st = 0.25 * ppm;
     // 刀の幅を変えたら、彫り跡の長さも合わせて変える
-    let size = set.haba / 1.15;
+    let unit = set.haba / 1.15;
     let mut white = vec![0.0f32; w * h];
     for (no, i, j) in seeds {
         let q = ((i as f32 + hash(i, j, 62)) * s * ppm, (j as f32 + hash(i, j, 63)) * s * ppm);
         let Some(g) = cell_at(q.0, q.1) else { continue };
         let (t, part) = (tone[g], masu[g].part);
-        if t < DARK || blank(part) || !clear(&drawn, q.0, q.1, part, gap(t)) {
+        if t < DARK || blank(part) || !clear(&drawn, q.0, q.1, part, gap(t, g)) {
             continue;
         }
-        let long = lerp(6.0, 24.0, hash(i, j, 64)) * size * lerp(0.6, 1.0, t) * ppm;
+        let no_ = masu[g].katana;
+        let long = KATANA[no_].long * size[g] / KATANA[no_].gap;
+        let long = lerp(6.0, 24.0, hash(i, j, 64)) * unit * long * lerp(0.6, 1.0, t) * ppm;
         let run = |sign: f32, long: f32| {
             let (mut p, mut d, mut a) = (q, (masu[g].d.0 * sign, masu[g].d.1 * sign), vec![]);
             while a.len() as f32 * st < long {
@@ -463,7 +534,7 @@ pub fn hori(
                 }
                 let r = (p.0 + e.0 * st, p.1 + e.1 * st);
                 let Some(n) = cell_at(r.0, r.1) else { break };
-                if masu[n].part != part || tone[n] < DARK * 0.8 || !clear(&drawn, r.0, r.1, part, gap(tone[n]) * 0.72) {
+                if masu[n].part != part || tone[n] < DARK * 0.8 || !clear(&drawn, r.0, r.1, part, gap(tone[n], n) * 0.72) {
                     break;
                 }
                 a.push(r);
@@ -477,7 +548,7 @@ pub fn hori(
         line.extend(run(1.0, long * (1.0 - k)));
         let n = line.len();
         // 点のような彫りは散らかって見えるので、細かい葉の外では彫らない
-        if n < 3 || (n as f32) * st < if part < SORA && fine(part) { 0.9 } else { 2.2 } * size.min(1.0) * ppm {
+        if n < 3 || (n as f32) * st < if part < SORA && fine(part) { 0.9 } else { 2.2 * size[g] } * unit.min(1.0) * ppm {
             continue;
         }
         for p in &line {
@@ -485,13 +556,14 @@ pub fn hori(
         }
         let id = (no * 1e6) as i32;
         let flip = hash(i, j, 71) < 0.12;
-        // 丸刀の跡: 入りは丸く、抜きは細い。明るいほど深く、太い
+        // 明るいほど深く、太い
         let wd: Vec<f32> = (0..n)
             .map(|k| {
                 let u = k as f32 / (n - 1) as f32;
                 let u = if flip { 1.0 - u } else { u };
-                let t = cell_at(line[k].0, line[k].1).map_or(0.0, |g| tone[g]);
-                gap(t) * lerp(0.18, 1.42, t.powf(1.3)) * (smooth(-0.05, 0.18, u) * smooth(1.03, 0.6, u)).powf(0.7) * (0.86 + 0.28 * noise(u * 5.0, id as f32, 66))
+                let Some(g) = cell_at(line[k].0, line[k].1) else { return 0.0 };
+                let (t, (a, b)) = (tone[g], KATANA[no_].wide);
+                gap(t, g) * lerp(a, b, t.powf(1.3)) * Katana::shape(no_, u) * (0.86 + 0.28 * noise(u * 5.0, id as f32, 66))
             })
             .collect();
         // 手のゆれ

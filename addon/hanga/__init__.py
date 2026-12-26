@@ -50,6 +50,7 @@ RECIPES = {
 }
 SKY_NO = {"PAPER": 0, "YUU": 1, "HIRU": 2, "YORU": 3}
 BOKASHI_NO = {"NONE": 0, "TOP": 1, "BOTTOM": 2, "AUTO": 3}
+KATANA_NO = {"AUTO": 0, "MARU": 1, "SANKAKU": 2, "HIRA": 3}
 HORISEN_NO = {"NONE": 0, "ALONG": 1, "AROUND": 2, "AUTO": 3}
 
 
@@ -67,13 +68,15 @@ class HangaScene(bpy.types.PropertyGroup):
         name="作風",
         items=[
             ("NISHIKIE", "錦絵", "主版 1 枚と色版 4 枚で摺る、色の浮世絵"),
-            ("SHIRO", "白黒の木版", "真っ黒な板 1 枚から、光の当たる所だけを丸刀で彫り起こす"),
+            ("SHIRO", "白黒の木版", "真っ黒な板 1 枚から、光の当たる所だけを彫り起こす"),
         ],
         default="NISHIKIE",
     )
-    haba: FloatProperty(name="丸刀の幅 (mm)", description="彫り跡の間隔。小さいほど細かい絵になる", default=1.15, min=0.5, soft_max=4.0, max=10.0)
+    haba: FloatProperty(name="刀の幅 (mm)", description="丸刀の彫り跡の間隔。三角刀と平刀も、これに合わせて変わる。小さいほど細かい絵になる", default=1.15, min=0.5, soft_max=4.0, max=10.0)
     kuro: FloatProperty(name="黒の量", description="彫らずに残す黒の多さ。場面の明るさによらず、絵全体がこの量に近づくように自動で合わせる", default=0.4, min=0.0, max=1.0)
     kage_akarusa: FloatProperty(name="影の中の明るさ", description="光の届かない所を、空の開けた方からの弱い光でどれだけ彫るか。0 なら影は真っ黒", default=0.16, min=0.0, max=1.0)
+    kyojaku: FloatProperty(name="強弱", description="広い面に、彫り残した黒と、さらった白のまとまりを作る強さ。0 なら同じ調子で彫る", default=0.7, min=0.0, max=1.5)
+    arasa: FloatProperty(name="手前の荒さ", description="手前の物を大きな刀で荒く、奥の物を細かく彫る強さ。0 なら、どこも同じ大きさ", default=0.7, min=0.0, max=2.0)
     recipe: EnumProperty(
         name="摺り",
         description="版ごとの絵具の組み合わせ。選ぶと、下の絵具と濃さが入れ替わる",
@@ -178,6 +181,17 @@ class HangaMaterial(bpy.types.PropertyGroup):
         ],
         default="AUTO",
     )
+    katana: EnumProperty(
+        name="刀",
+        description="白黒の木版で使う刀",
+        items=[
+            ("AUTO", "自動", "柱のような細長い物と細かい葉は三角刀、障子紙と光る物は平刀、ほかは丸刀"),
+            ("MARU", "丸刀", "丸く入って細く抜ける、ふつうの彫り跡"),
+            ("SANKAKU", "三角刀", "細く鋭い、長い線"),
+            ("HIRA", "平刀", "幅の広い、四角い跡"),
+        ],
+        default="AUTO",
+    )
 
 
 def shape_changed(_self, _context):
@@ -257,7 +271,7 @@ SWAP = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], np.fl
 def material_bytes(m):
     """素材 1 つ分。m は評価後の素材か None"""
     if m is None:
-        return struct.pack("<3f7If", 0.8, 0.8, 0.8, 1, 0, 1, 1, 3, 0, 3, 0.0)
+        return struct.pack("<3f7IfI", 0.8, 0.8, 0.8, 1, 0, 1, 1, 3, 0, 3, 0.0, 0)
     return struct.pack("<3f", *base_color(m)) + plate_bytes(m.original)
 
 
@@ -267,7 +281,7 @@ def plate_bytes(m):
     # 自動では、光を通す素材（半透明 BSDF）のうち、平らで広い物だけを透かす
     thin = m.node_tree and any(n.type == "BSDF_TRANSLUCENT" for n in m.node_tree.nodes)
     sukeru = {"AUTO": 2 if thin else 0, "ON": 1, "OFF": 0}[h.sukeru]
-    return struct.pack("<7If", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi], sukeru, HORISEN_NO[h.horisen], glow(m))
+    return struct.pack("<7IfI", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi], sukeru, HORISEN_NO[h.horisen], glow(m), KATANA_NO[h.katana])
 
 
 def luminance(c):
@@ -468,7 +482,7 @@ def conditions(hs, size, margin, flags, vm, persp, proj, near, view, sun, lights
     out += struct.pack("<2I", SKY_NO[hs.sky], kage)
     out += struct.pack("<20f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.line, hs.crease, hs.yokuyo, hs.hoso, hs.iro, hs.boka, hs.sen, hs.kasumi, hs.kasumi_futosa, hs.kasumi_oku, hs.kasumi_katachi, hs.enkin, *view[:3, 0])
     shiro = hs.sakufu == "SHIRO"
-    out += struct.pack("<I3f", shiro, hs.haba, hs.kuro, hs.kage_akarusa) + light_bytes(view, lights if shiro else [])
+    out += struct.pack("<I5f", shiro, hs.haba, hs.kuro, hs.kage_akarusa, hs.kyojaku, hs.arasa) + light_bytes(view, lights if shiro else [])
     for i in range(5):
         out += struct.pack("<I2f", INK_NO[getattr(hs, f"ink{i}")], getattr(hs, f"amount{i}"), getattr(hs, f"force{i}"))
     return out + struct.pack("<I", len(mats)) + b"".join(mats)
@@ -965,7 +979,7 @@ class HANGA_PT_hori(Panel, bpy.types.Panel):
         c, h = self.layout, context.scene.hanga
         c.use_property_split = True
         nishikie = ("line", "yokuyo", "hoso", "crease", "iro", "boka", "kage", "sen", "enkin")
-        for p in ("haba", "kuro", "kage_akarusa", "line", "hoso", "crease", "enkin") if h.sakufu == "SHIRO" else nishikie:
+        for p in ("haba", "kuro", "kage_akarusa", "kyojaku", "arasa", "line", "hoso", "crease", "enkin") if h.sakufu == "SHIRO" else nishikie:
             c.prop(h, p)
         c.prop(h, "kasumi")
         if h.kasumi:
@@ -1003,7 +1017,7 @@ class HANGA_PT_material(Panel, bpy.types.Panel):
         else:
             c.prop(m, "diffuse_color", text="色")
         if s.sakufu == "SHIRO":
-            for p in ("line", "sukeru", "horisen"):
+            for p in ("katana", "horisen", "line", "sukeru"):
                 c.prop(h, p)
             return
         c.prop(h, "auto")

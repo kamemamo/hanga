@@ -53,6 +53,8 @@ struct Material {
     horisen: u32,
     /// 自分で光る強さ（白黒の木版だけで使う）
     hikaru: f32,
+    /// 白黒の木版で使う刀。0 自動、1 丸刀、2 三角刀、3 平刀
+    katana: u32,
 }
 
 /// 版の組み合わせごとの、摺り上がりの色（線形の sRGB）。彫る版は摺る力では変わらないので、ふつうの力（1）で比べる
@@ -337,9 +339,9 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let [dan, futosa, oku, tane] = r.fs()?;
     // 浮世絵の遠近の強さと、場面の東の向き
     let [enkin, ex, ey, ez] = r.fs()?;
-    // 作風: 0 錦絵、1 白黒の木版。続けて、丸刀の幅、黒の量、影の中の明るさ、光の並び
+    // 作風: 0 錦絵、1 白黒の木版。続けて、丸刀の幅、黒の量、影の中の明るさ、強弱、手前の荒さ、光の並び
     let shiro = r.u()? == 1;
-    let [haba, kuro, kage_no] = r.fs()?;
+    let [haba, kuro, kage_no, kyojaku, arasa] = r.fs()?;
     let mut hikari = vec![];
     for _ in 0..r.u()? {
         let kind = r.u()?;
@@ -358,7 +360,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     for _ in 0..r.u()? {
         let rgb = r.fs()?;
         let (auto, mask, line, shade, bokashi, sukeru, horisen) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
-        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen, hikaru: r.f()? });
+        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen, hikaru: r.f()?, katana: r.u()? });
     }
     let mut own = None;
     let geo = match geo {
@@ -657,7 +659,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             .collect();
         // 霞は、紙の地を残すだけの、線のない面
         let no = mats.len() as u32;
-        mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0, hikaru: 0.0 });
+        mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0, hikaru: 0.0, katana: 0 });
         set.push([0, 0]);
         span.push((0.0, hmm));
         auto.push(Boka::Off);
@@ -747,8 +749,8 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         if hikari.is_empty() {
             hikari.push(Hikari { kind: 1, p: light, n: -light, e: 1.0, r: 0.01, cos: (0.0, 0.0) });
         }
-        let zai: Vec<Zai> = mats.iter().map(|m| Zai { rgb: m.rgb, thin: m.sukeru != 0, line: m.line, hikaru: m.hikaru }).collect();
-        let set = Set { haba, kuro, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up };
+        let zai: Vec<Zai> = mats.iter().map(|m| Zai { rgb: m.rgb, thin: m.sukeru != 0, line: m.line, hikaru: m.hikaru, katana: m.katana }).collect();
+        let set = Set { haba, kuro, kyojaku, enkin: arasa, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up };
         let cut = hori(&v, men, &key, |k| k >= OBJ && k < KASUMI, ki, inn, &zai, &hikari, &bar, &strokes, &set);
         let block = [Block { ink: vec![1.0; w * h], cut }];
         if let Some(d) = dir {
