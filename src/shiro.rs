@@ -1,0 +1,639 @@
+//! 白黒の木版: 真っ黒な板から始めて、光の当たる所だけを丸刀で彫り起こす。
+//! 灰色は使わない。明るさは、彫り跡の太さと間隔だけで出す。刀の向きは、面の向きと光の向きから決める。
+
+use crate::carve::{blur, engrave, visible};
+use crate::math::*;
+use crate::scene::Stroke;
+use crate::view::View;
+use rayon::prelude::*;
+
+/// 光をさえぎる物を、早く探すための木。座標は形のまま（カメラの座標ではない）
+pub struct Ki {
+    nodes: Vec<Node>,
+    tri: Vec<([V3; 3], u32)>,
+}
+/// n が 0 なら枝で、左は次の番号、右は a。そうでなければ葉で、三角形は a から n 個
+struct Node {
+    lo: V3,
+    hi: V3,
+    a: u32,
+    n: u32,
+}
+
+fn each(a: V3, b: V3, f: fn(f32, f32) -> f32) -> V3 {
+    v3(f(a.x, b.x), f(a.y, b.y), f(a.z, b.z))
+}
+
+fn build(tri: &mut [([V3; 3], u32)], at: usize, out: &mut Vec<Node>) {
+    let (mut lo, mut hi) = (v3(f32::MAX, f32::MAX, f32::MAX), v3(f32::MIN, f32::MIN, f32::MIN));
+    let (mut cl, mut ch) = (lo, hi);
+    for (p, _) in tri.iter() {
+        let c = p[0] + p[1] + p[2];
+        (cl, ch) = (each(cl, c, f32::min), each(ch, c, f32::max));
+        (lo, hi) = p.iter().fold((lo, hi), |s, &p| (each(s.0, p, f32::min), each(s.1, p, f32::max)));
+    }
+    let me = out.len();
+    out.push(Node { lo, hi, a: at as u32, n: tri.len() as u32 });
+    if tri.len() <= 4 {
+        return;
+    }
+    out[me].n = 0;
+    let s = ch - cl;
+    let key = move |t: &([V3; 3], u32)| {
+        let c = t.0[0] + t.0[1] + t.0[2];
+        if s.x >= s.y && s.x >= s.z { c.x } else if s.y >= s.z { c.y } else { c.z }
+    };
+    let m = tri.len() / 2;
+    tri.select_nth_unstable_by(m, |a, b| key(a).total_cmp(&key(b)));
+    let big = tri.len() > 50_000;
+    let (l, r) = tri.split_at_mut(m);
+    if !big {
+        build(l, at, out);
+        out[me].a = out.len() as u32;
+        build(r, at + m, out);
+        return;
+    }
+    let (mut x, mut y) = (vec![], vec![]);
+    rayon::join(|| build(l, at, &mut x), || build(r, at + m, &mut y));
+    for v in [x, y] {
+        let o = out.len() as u32;
+        out[me].a = o; // 右を足したときの番号が残る
+        out.extend(v.into_iter().map(|n| Node { a: if n.n == 0 { n.a + o } else { n.a }, ..n }));
+    }
+}
+
+impl Ki {
+    pub fn new(mut tri: Vec<([V3; 3], u32)>) -> Ki {
+        let ok = |p: &V3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+        tri.retain(|t| t.0.iter().all(ok));
+        let mut nodes = vec![];
+        if !tri.is_empty() {
+            build(&mut tri, 0, &mut nodes);
+        }
+        Ki { nodes, tri }
+    }
+    /// o から d の向きに far まで、光がどれだけ通るか。素材ごとの通す割合を掛けていく
+    fn pass(&self, o: V3, d: V3, far: f32, thin: &[f32]) -> f32 {
+        if self.nodes.is_empty() {
+            return 1.0;
+        }
+        let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let side = |lo: f32, hi: f32, o: f32, i: f32| {
+            let (a, b) = ((lo - o) * i, (hi - o) * i);
+            (a.min(b), a.max(b))
+        };
+        let (mut st, mut n, mut left) = ([0u32; 64], 1, 1.0f32);
+        while n > 0 {
+            n -= 1;
+            let i = st[n];
+            let b = &self.nodes[i as usize];
+            let (x, y, z) = (side(b.lo.x, b.hi.x, o.x, inv.x), side(b.lo.y, b.hi.y, o.y, inv.y), side(b.lo.z, b.hi.z, o.z, inv.z));
+            if x.0.max(y.0).max(z.0).max(0.0) > x.1.min(y.1).min(z.1).min(far) {
+                continue;
+            }
+            if b.n == 0 {
+                (st[n], st[n + 1]) = (b.a, i + 1);
+                n += 2;
+                continue;
+            }
+            for (t, m) in &self.tri[b.a as usize..(b.a + b.n) as usize] {
+                let (e, g) = (t[1] - t[0], t[2] - t[0]);
+                let p = d.cross(g);
+                let det = e.dot(p);
+                if det == 0.0 {
+                    continue;
+                }
+                let s = o - t[0];
+                let u = s.dot(p) / det;
+                let q = s.cross(e);
+                let v = d.dot(q) / det;
+                let r = g.dot(q) / det;
+                if !(u >= 0.0 && v >= 0.0 && u + v <= 1.0 && r > 0.0 && r < far) {
+                    continue;
+                }
+                left *= thin[*m as usize];
+                if left < 0.02 {
+                    return 0.0;
+                }
+            }
+        }
+        left
+    }
+}
+
+/// 光。座標はカメラの座標
+#[derive(Clone, Copy, Debug)]
+pub struct Hikari {
+    /// 0 点、1 サン、2 面、3 スポット
+    pub kind: u32,
+    /// サンなら光の来る向き
+    pub p: V3,
+    /// 面とスポットの、照らす向き
+    pub n: V3,
+    pub e: f32,
+    pub r: f32,
+    /// スポットの外側と内側の、角度の余弦
+    pub cos: (f32, f32),
+}
+impl Hikari {
+    /// q から見た光の向き・距離・さえぎる物がないときの強さ。jit は光の大きさの中のずれ（−1〜1）
+    fn at(&self, q: V3, jit: V3) -> (V3, f32, f32) {
+        if self.kind == 1 {
+            return ((self.p + jit * self.r).unit(), 1e30, self.e);
+        }
+        let v = self.p + jit * self.r - q;
+        let l = v.len().max(1e-6);
+        let d = v * (1.0 / l);
+        let c = -d.dot(self.n);
+        let k = match self.kind {
+            2 => c.max(0.0),
+            3 => smooth(self.cos.0, self.cos.1.max(self.cos.0 + 1e-4), c),
+            _ => 1.0,
+        };
+        (d, l * 0.98, self.e * k / (l * l).max(self.r * self.r).max(1e-4))
+    }
+}
+
+/// 画素に写っている面。座標はカメラの座標
+pub struct Men {
+    pub p: V3,
+    /// なめらかな法線と、面そのものの法線
+    pub n: V3,
+    pub g: V3,
+    /// 刀を沿わせる向き。None なら光の向きに沿わせる
+    pub a: Option<V3>,
+    pub mat: u32,
+}
+
+pub struct Zai {
+    pub rgb: [f32; 3],
+    pub thin: bool,
+    pub line: bool,
+    /// 自分で光る強さ
+    pub hikaru: f32,
+}
+
+pub struct Set {
+    /// 丸刀の幅（mm）
+    pub haba: f32,
+    /// 黒の量（0〜1）
+    pub kuro: f32,
+    /// 影の中の明るさ
+    pub kage: f32,
+    pub sky: u32,
+    pub draft: bool,
+    /// 板の端を見せるか
+    pub frame: bool,
+    pub up: V3,
+}
+
+/// 画素の区切りの番号のうち、特別なもの
+pub const SORA: u32 = u32::MAX;
+pub const KASUMI: u32 = u32::MAX - 1;
+
+/// 黒く残す所と、大きくさらう所の境
+const KURO: f32 = 0.12;
+const SHIRO: f32 = 0.90;
+/// これより暗い所は彫らない
+const DARK: f32 = 0.07;
+
+/// 明るさの割合 x に、いくつの累乗を掛ければ、平均の明るさが want になるか
+fn gamma(x: &[f32], want: f32) -> f32 {
+    let mean = |g: f32| x.iter().map(|&x| level(x, g)).sum::<f32>() / x.len().max(1) as f32;
+    let (mut a, mut b) = (0.3f32, 3.0f32);
+    for _ in 0..16 {
+        let m = (a + b) / 2.0;
+        if mean(m) > want { a = m } else { b = m }
+    }
+    (a + b) / 2.0
+}
+fn level(x: f32, g: f32) -> f32 {
+    // 平らに照らされた絵では、累乗だけでは暗くならないので、全体も下げる
+    let x = x * (1.4 / g).min(1.0).sqrt();
+    let t = ((x.powf(g) * 1.12 - 0.10 - KURO) / (SHIRO - KURO)).clamp(0.0, 1.0);
+    // 中間を減らして、黒と白に寄せる
+    lerp(t, t * t * (3.0 - 2.0 * t), 0.7)
+}
+fn rank(mut v: Vec<f32>, t: f32) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let k = ((v.len() - 1) as f32 * t) as usize;
+    *v.select_nth_unstable_by(k, f32::total_cmp).1
+}
+
+/// 主版を彫る。残した所（黒）が 1。key は画素の区切り（物と面のまとまり）、fine は木の葉のような細かい面の集まり、
+/// inn はカメラの座標から形の座標へ（位置なら 1、向きなら 0 を渡す）
+#[allow(clippy::too_many_arguments)]
+pub fn hori(
+    v: &View,
+    men: impl Fn(usize) -> Option<Men> + Sync,
+    key: &[u32],
+    fine: impl Fn(u32) -> bool + Sync,
+    ki: &Ki,
+    inn: impl Fn(V3, f32) -> V3 + Sync,
+    zai: &[Zai],
+    li: &[Hikari],
+    bar: &[bool],
+    strokes: &[Stroke],
+    set: &Set,
+) -> Vec<f32> {
+    let (w, h, ppm) = (v.w, v.h, v.ppm);
+    let up = set.up;
+    let thin: Vec<f32> = zai.iter().map(|m| if m.thin { 0.55 } else { 0.0 }).collect();
+    let step = ((if set.draft { 0.6 } else { 0.3 } * ppm) as usize).max(1);
+    let (nl, na) = if set.draft { (3, 4) } else { (8, 7) };
+    let (gw, gh) = (w.div_ceil(step), h.div_ceil(step));
+    let mid = |g: usize| (g / gw * step + step / 2).min(h - 1) * w + (g % gw * step + step / 2).min(w - 1);
+
+    // 升目ごとに、届く光・空の開け具合・紙の上の刀の向き・区切り
+    struct Masu {
+        hi: f32,
+        glow: f32,
+        open: f32,
+        d: (f32, f32),
+        part: u32,
+    }
+    let masu: Vec<Masu> = (0..gw * gh)
+        .into_par_iter()
+        .map(|g| {
+            let i = mid(g);
+            let (x, y) = ((i % w) as f32 / ppm, (i / w) as f32 / ppm);
+            let part = key[i];
+            let Some(m) = men(i).filter(|_| part < KASUMI) else {
+                // 空: 横にたなびく
+                let a = (fbm(x * 0.012 + 0.5, y * 0.05, 31, 3) - fbm(x * 0.012 - 0.5, y * 0.05, 31, 3)) * 0.5;
+                let l = 1f32.hypot(a);
+                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d: (1.0 / l, a / l), part: if part < KASUMI { KASUMI } else { part } };
+            };
+            let z = &zai[m.mat as usize];
+            let eye = if v.cam.persp { m.p.unit() } else { v3(0.0, 1.0, 0.0) };
+            let face = |n: V3| if n.dot(eye) > 0.0 { -n } else { n };
+            let (n, gn) = (face(m.n), face(m.g));
+            // 自分の面に当たらないように、少し浮かせて調べる
+            let e = if v.cam.persp { m.p.len() } else { 1.0 / v.cam.fx * w as f32 };
+            let (o, back) = (inn(m.p + gn * (e * 1e-3), 1.0), inn(m.p - gn * (e * 1e-3 + 0.01), 1.0));
+            let rnd = |j: u32, k: u32| hash(g as i32, j as i32, k);
+            let near: Vec<(V3, f32)> = li.iter().map(|l| l.at(m.p, V3::default())).map(|(d, _, e)| (d, e)).collect();
+            let all: f32 = near.iter().map(|l| l.1).sum();
+            let (mut hi, mut best) = (0.0, (0.0, up));
+            for (k, l) in li.iter().enumerate() {
+                let (d0, e0) = near[k];
+                // 刀の向きは、影の中でも、いちばん強い光から決める
+                if e0 > best.0 {
+                    best = (e0, d0);
+                }
+                if e0 <= all * 0.004 {
+                    continue;
+                }
+                let (mut s, mut n_, mut same) = (0.0, 0, (f32::MAX, f32::MIN));
+                for j in 0..nl {
+                    // はじめの数本がみな同じなら、影の縁ではないので、そこでやめる
+                    if j == 3 && same.1 - same.0 < 0.01 {
+                        break;
+                    }
+                    n_ += 1;
+                    let k = k as u32 * 3;
+                    let jit = v3(rnd(j, 401 + k), rnd(j, 402 + k), rnd(j, 403 + k)) * 2.0 - v3(1.0, 1.0, 1.0);
+                    let (d, far, e) = l.at(m.p, jit);
+                    let c = n.dot(d);
+                    if c > 0.0 && gn.dot(d) > 0.0 {
+                        let k = ki.pass(o, inn(d, 0.0), far, &thin);
+                        same = (same.0.min(k), same.1.max(k));
+                        s += c * e * k;
+                    } else if c < 0.0 && z.thin {
+                        // 障子紙は、裏からの光でも明るい
+                        let k = ki.pass(back, inn(d, 0.0), far, &thin);
+                        same = (same.0.min(k), same.1.max(k));
+                        s -= c * 0.75 * e * k;
+                    }
+                }
+                hi += s / n_ as f32;
+            }
+            let mut open = 0.0;
+            for j in 0..na {
+                let (a, c) = (rnd(j, 301) * std::f32::consts::TAU, (j as f32 + rnd(j, 302)) / na as f32 * 2.0 - 1.0);
+                let r = (1.0 - c * c).max(0.0).sqrt();
+                let d = (n + v3(r * a.cos(), r * a.sin(), c) * 0.999).unit();
+                open += (0.65 + 0.35 * d.dot(up)) * ki.pass(o, inn(d, 0.0), 1e30, &thin);
+            }
+            let lum = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            // 素材の濃さは、控えめに効かせる
+            let c = lum(z.rgb).clamp(0.02, 0.95).powf(0.45);
+            // 面に沿う向きを、紙の上へ写す
+            let f = m.g;
+            let flat = |q: V3| if fine(part) { q - eye * eye.dot(q) } else { q - f * f.dot(q) };
+            let d = m
+                .a
+                .map(flat)
+                .filter(|a| a.len() > 0.2 && !fine(part))
+                .or_else(|| [best.1, up, v3(1.0, 0.0, 0.0)].into_iter().map(flat).find(|d| d.len() > 0.06))
+                .unwrap_or(up)
+                .unit();
+            let c_ = &v.cam;
+            let s = if c_.persp { (c_.fx * (d.x * m.p.y - m.p.x * d.y), -c_.fy * (d.z * m.p.y - (m.p.z - c_.eye) * d.y)) } else { (c_.fx * d.x, -c_.fy * d.z) };
+            let l = s.0.hypot(s.1).max(1e-9);
+            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: (s.0 / l, s.1 / l), part }
+        })
+        .collect();
+
+    // 光と空の明るさを、この絵の中での割合にする。光がほとんど届かない絵では、空の明るさで彫る
+    let body: Vec<&Masu> = masu.iter().filter(|m| m.part < KASUMI).collect();
+    let top = rank(body.iter().map(|m| m.hi).filter(|&e| e > 0.0).collect(), 0.97);
+    let sky = rank(body.iter().map(|m| m.open).collect(), 0.97).max(0.05);
+    let lit = body.iter().filter(|m| m.hi > 0.05 * top).count() as f32 / body.len().max(1) as f32;
+    let weak = lerp(1.0, set.kage, smooth(0.02, 0.15, lit));
+    let rate = |m: &Masu| {
+        let glow = if m.glow > 0.0 { if top > 0.0 { m.glow / top } else { 1.0 } } else { 0.0 };
+        glow + weak * m.open / sky + if top > 0.0 { m.hi / top } else { 0.0 }
+    };
+    let rates: Vec<f32> = body.iter().map(|m| rate(m)).collect();
+    let white = rank(rates.clone(), 0.92).max(1e-9);
+    let some: Vec<f32> = rates.iter().step_by((rates.len() / 40_000).max(1)).map(|r| r / white).collect();
+    let g = gamma(&some, lerp(0.74, 0.02, set.kuro));
+    let tone: Vec<f32> = masu
+        .iter()
+        .enumerate()
+        .map(|(k, m)| match m.part {
+            KASUMI => 1.0,
+            SORA => {
+                let i = mid(k);
+                let (x, y) = ((i % w) as f32 / ppm, (i / w) as f32 / ppm);
+                let t = (y / v.horizon.max(1.0)).clamp(0.0, 1.0);
+                let c = fbm(x * 0.012, y * 0.05, 31, 3) - 0.45;
+                match set.sky {
+                    0 => 1.0,
+                    1 => ((lerp(-0.15, 0.62, t.powf(1.6)) + c * 0.5 * t.min(0.6) - KURO) / (SHIRO - KURO)).clamp(0.0, 1.0),
+                    2 => (lerp(0.42, 0.95, t.powf(0.8)) + c * 0.9).clamp(0.12, 1.0),
+                    _ => 0.0,
+                }
+            }
+            _ => level(rate(m) / white, g),
+        })
+        .collect();
+    let mut tone = tone;
+    // すっかり黒くなった大きな物も、光を受けていれば、いちばん明るい所だけを細く彫って、丸みを見せる
+    let mut parts: std::collections::HashMap<u32, Vec<usize>> = Default::default();
+    for (k, m) in masu.iter().enumerate().filter(|(_, m)| m.part < KASUMI) {
+        parts.entry(m.part).or_default().push(k);
+    }
+    let least = (150.0 * (ppm / step as f32).powi(2)) as usize;
+    for at in parts.values().filter(|a| a.len() > least) {
+        let of = |t: f32| rank(at.iter().map(|&k| masu[k].hi).collect(), t);
+        let (half, best) = (of(0.5), of(0.98));
+        // 平らに照らされた物は、丸みを見せる要がない
+        if rank(at.iter().map(|&k| tone[k]).collect(), 0.98) < 0.15 && best > 0.01 * top && half < 0.7 * best {
+            for &k in at {
+                tone[k] = tone[k].max(0.24 * smooth(0.5, 1.0, masu[k].hi / best));
+            }
+        }
+    }
+    // 光のざらつきを、同じ区切りの中だけでならす
+    let near = |g: usize, r: i32| {
+        let (x, y) = ((g % gw) as i32, (g / gw) as i32);
+        (-r..=r).flat_map(move |b| (-r..=r).map(move |a| (a, b))).filter_map(move |(a, b)| {
+            let (p, q) = (x + a, y + b);
+            (p >= 0 && q >= 0 && p < gw as i32 && q < gh as i32).then(|| ((a as f32).hypot(b as f32), q as usize * gw + p as usize))
+        })
+    };
+    let tone: Vec<f32> = (0..gw * gh)
+        .into_par_iter()
+        .map(|g| {
+            let (s, n) = near(g, if set.draft { 1 } else { 2 }).filter(|&(_, j)| masu[j].part == masu[g].part).fold((0.0, 0.0), |s, (_, j)| (s.0 + tone[j], s.1 + 1.0));
+            s / n
+        })
+        .collect();
+    // 手前の物のすぐ後ろは暗く残して、輪郭線なしで前後を分ける
+    let r = (2.2 * ppm / step as f32).max(1.0);
+    let inv: Vec<f32> = (0..gw * gh).map(|g| if v.cam.persp { v.inv[mid(g)] } else { 1.0 / v.dist(mid(g)).max(1e-3) }).collect();
+    let tone: Vec<f32> = (0..gw * gh)
+        .into_par_iter()
+        .map(|g| {
+            let me = masu[g].part;
+            if tone[g] <= 0.0 || me == KASUMI || me == SORA && set.sky == 0 {
+                return tone[g];
+            }
+            let back = if me == SORA { 0.0 } else { inv[g] };
+            let d = near(g, r as i32)
+                .filter(|&(_, j)| masu[j].part != me && masu[j].part < KASUMI && inv[j] > back * 1.25 + 1e-9)
+                .fold(1.0f32, |d, (l, _)| d.min(l / r));
+            // 明るい空では、境だけを細く残す
+            tone[g] * smooth(0.15, 1.0, if me == SORA && set.sky == 2 { (d * 2.5).min(1.0) } else { d })
+        })
+        .collect();
+
+    let cell_at = |x: f32, y: f32| (x >= 0.0 && y >= 0.0 && x < w as f32 && y < h as f32).then(|| (y as usize / step) * gw + x as usize / step);
+    let blank = |p: u32| p == KASUMI || p == SORA && set.sky == 0;
+    // 彫り跡。升目に入れて、ほかの彫り跡に近すぎないかを調べる
+    let gap = |t: f32| set.haba * ppm * lerp(1.35, 0.92, smooth(0.05, 0.8, t));
+    let cell = set.haba * ppm * 1.5;
+    let (cw, ch) = ((w as f32 / cell) as usize + 1, (h as f32 / cell) as usize + 1);
+    let mut drawn: Vec<Vec<(f32, f32, u32)>> = vec![vec![]; cw * ch];
+    let clear = |drawn: &[Vec<(f32, f32, u32)>], x: f32, y: f32, part: u32, r: f32| {
+        let (cx, cy) = ((x / cell) as usize, (y / cell) as usize);
+        (cy.saturating_sub(1)..(cy + 2).min(ch))
+            .all(|b| (cx.saturating_sub(1)..(cx + 2).min(cw)).all(|a| drawn[b * cw + a].iter().all(|q| q.2 != part || (q.0 - x).powi(2) + (q.1 - y).powi(2) >= r * r)))
+    };
+    // 始める所は、紙の上の mm で決めた升目から、でたらめな順に選ぶ
+    let s = set.haba * 0.5;
+    let (sw, sh) = ((w as f32 / ppm / s) as i32 + 1, (h as f32 / ppm / s) as i32 + 1);
+    let mut seeds: Vec<(f32, i32, i32)> = (0..sw * sh).map(|k| (hash(k % sw, k / sw, 61), k % sw, k / sw)).collect();
+    seeds.par_sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let st = 0.25 * ppm;
+    // 刀の幅を変えたら、彫り跡の長さも合わせて変える
+    let size = set.haba / 1.15;
+    let mut white = vec![0.0f32; w * h];
+    for (no, i, j) in seeds {
+        let q = ((i as f32 + hash(i, j, 62)) * s * ppm, (j as f32 + hash(i, j, 63)) * s * ppm);
+        let Some(g) = cell_at(q.0, q.1) else { continue };
+        let (t, part) = (tone[g], masu[g].part);
+        if t < DARK || blank(part) || !clear(&drawn, q.0, q.1, part, gap(t)) {
+            continue;
+        }
+        let long = lerp(6.0, 24.0, hash(i, j, 64)) * size * lerp(0.6, 1.0, t) * ppm;
+        let run = |sign: f32, long: f32| {
+            let (mut p, mut d, mut a) = (q, (masu[g].d.0 * sign, masu[g].d.1 * sign), vec![]);
+            while a.len() as f32 * st < long {
+                let Some(m) = cell_at(p.0, p.1) else { break };
+                let e = masu[m].d;
+                let k = if e.0 * d.0 + e.1 * d.1 < 0.0 { -1.0 } else { 1.0 };
+                let e = (e.0 * k, e.1 * k);
+                if e.0 * d.0 + e.1 * d.1 < 0.8 {
+                    break;
+                }
+                let r = (p.0 + e.0 * st, p.1 + e.1 * st);
+                let Some(n) = cell_at(r.0, r.1) else { break };
+                if masu[n].part != part || tone[n] < DARK * 0.8 || !clear(&drawn, r.0, r.1, part, gap(tone[n]) * 0.72) {
+                    break;
+                }
+                a.push(r);
+                (p, d) = (r, e);
+            }
+            a
+        };
+        let k = lerp(0.3, 0.7, hash(i, j, 65));
+        let mut line: Vec<(f32, f32)> = run(-1.0, long * k).into_iter().rev().collect();
+        line.push(q);
+        line.extend(run(1.0, long * (1.0 - k)));
+        let n = line.len();
+        // 点のような彫りは散らかって見えるので、細かい葉の外では彫らない
+        if n < 3 || (n as f32) * st < if part < SORA && fine(part) { 0.9 } else { 2.2 } * size.min(1.0) * ppm {
+            continue;
+        }
+        for p in &line {
+            drawn[(p.1 / cell) as usize * cw + (p.0 / cell) as usize].push((p.0, p.1, part));
+        }
+        let id = (no * 1e6) as i32;
+        let flip = hash(i, j, 71) < 0.12;
+        // 丸刀の跡: 入りは丸く、抜きは細い。明るいほど深く、太い
+        let wd: Vec<f32> = (0..n)
+            .map(|k| {
+                let u = k as f32 / (n - 1) as f32;
+                let u = if flip { 1.0 - u } else { u };
+                let t = cell_at(line[k].0, line[k].1).map_or(0.0, |g| tone[g]);
+                gap(t) * lerp(0.18, 1.42, t.powf(1.3)) * (smooth(-0.05, 0.18, u) * smooth(1.03, 0.6, u)).powf(0.7) * (0.86 + 0.28 * noise(u * 5.0, id as f32, 66))
+            })
+            .collect();
+        // 手のゆれ
+        let line: Vec<_> = line
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                let u = k as f32 * st / ppm;
+                (p.0 + (noise(u * 0.3, id as f32, 67) - 0.5) * 0.3 * ppm, p.1 + (noise(u * 0.3, id as f32, 68) - 0.5) * 0.3 * ppm)
+            })
+            .collect();
+        engrave(&mut white, w, h, &line, &wd);
+    }
+
+    // 物の境: 明るい所には細い山を残し、暗い所では細く彫って形を見せる
+    let at = |i: usize| (i / w / step) * gw + i % w / step;
+    let far = |i: usize, dx: i32, dy: i32| {
+        let o = (0.8 * ppm) as i32;
+        let (x, y) = (((i % w) as i32 + dx * o).clamp(0, w as i32 - 1), ((i / w) as i32 + dy * o).clamp(0, h as i32 - 1));
+        tone[at(y as usize * w + x as usize)]
+    };
+    let has = |i: usize| men(i).is_none_or(|m| zai[m.mat as usize].line);
+    let edge: Vec<(f32, f32)> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let mut o = (0.0f32, 0.0f32);
+            for (ok, j, dx, dy) in [(i % w + 1 < w, i + 1, 1, 0), (i / w + 1 < h, i + w, 0, 1)] {
+                if !ok || key[i] == key[j] || bar[i] || bar[j] || !has(if v.inv[i] >= v.inv[j] { i } else { j }) {
+                    continue;
+                }
+                let m = far(i, -dx, -dy).max(far(j, dx, dy));
+                if m > 0.25 {
+                    o.0 = 1.0;
+                } else if m > 0.0 {
+                    o.1 = smooth(0.0, 0.10, m) * (0.55 + 0.45 * noise((i % w) as f32 / ppm * 0.12, (i / w) as f32 / ppm * 0.12, 77));
+                }
+            }
+            o
+        })
+        .collect();
+    let wide = |a: Vec<f32>, r: f32| -> Vec<f32> {
+        let r = r * ppm * 0.6;
+        blur(&a, w, h, r).iter().map(|&b| smooth(0.16, 0.30, b * r)).collect()
+    };
+    let keep = wide(edge.iter().map(|e| e.0).collect(), 0.26);
+    let line = wide(edge.iter().map(|e| e.1).collect(), 0.22);
+
+    // 細い物は、後ろが明るければ黒い線、暗ければ白い線にする
+    let thin_on = bar.iter().any(|&b| b);
+    let (mut black, mut pale) = (vec![0.0f32; w * h], vec![0.0f32; w * h]);
+    if thin_on || !strokes.is_empty() {
+        let is_bar: Vec<f32> = (0..gw * gh).map(|g| bar[mid(g)] as u8 as f32).collect();
+        let sg = (1.2 * ppm / step as f32).max(0.5);
+        let mean = |k: &dyn Fn(usize) -> f32| -> Vec<f32> {
+            let a: Vec<f32> = (0..gw * gh).map(k).collect();
+            let b: Vec<f32> = (0..gw * gh).map(|g| a[g] * tone[g]).collect();
+            blur(&b, gw, gh, sg).iter().zip(&blur(&a, gw, gh, sg)).map(|(b, a)| if *a > 1e-4 { b / a } else { 0.0 }).collect()
+        };
+        let back = mean(&|g| 1.0 - is_bar[g]);
+        if thin_on {
+            let own = mean(&|g| is_bar[g]);
+            // 角を刃の分だけ丸める
+            let m = blur(&bar.iter().map(|&b| b as u8 as f32).collect::<Vec<_>>(), w, h, (0.10 * ppm).max(0.5));
+            black.par_iter_mut().zip(pale.par_iter_mut()).enumerate().filter(|(i, _)| m[*i] > 0.0).for_each(|(i, (b, p))| {
+                let g = at(i);
+                *b = smooth(0.30, 0.60, m[i]);
+                if back[g] < 0.4 && own[g] > 0.04 {
+                    let k = lerp(0.72, 0.36, smooth(0.0, 0.6, own[g]));
+                    *p = smooth(k - 0.12, k + 0.12, m[i]);
+                }
+            });
+        }
+        for (i, s) in strokes.iter().enumerate() {
+            for run in visible(s, v) {
+                let n = run.len();
+                let wd = |on: bool| -> Vec<f32> {
+                    (0..n)
+                        .map(|k| {
+                            let t = k as f32 / (n - 1) as f32;
+                            let b = cell_at(run[k].0, run[k].1).map_or(0.0, |g| back[g]);
+                            let e = if on { smooth(0.34, 0.46, b) } else { smooth(0.46, 0.34, b) };
+                            e * s.w * ppm * (0.35 + 0.65 * (4.0 * t * (1.0 - t)).powf(0.45)) * (0.88 + 0.24 * noise(t * 5.0, i as f32, 2))
+                        })
+                        .collect()
+                };
+                engrave(&mut black, w, h, &run, &wd(true));
+                engrave(&mut pale, w, h, &run, &wd(false));
+            }
+        }
+    }
+    // 何も彫らずに、すっかりさらう所
+    let bare = key.iter().any(|&k| blank(k)).then(|| blur(&key.iter().map(|&k| blank(k) as u8 as f32).collect::<Vec<_>>(), w, h, 0.17 * ppm));
+    (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let mut c = 1.0 - white[i] * (1.0 - keep[i]);
+            if let Some(b) = &bare {
+                c = c.min(1.0 - smooth(0.36, 0.64, b[i]) * (1.0 - keep[i]));
+            }
+            c = c.min(1.0 - line[i]).max(black[i]).min(1.0 - pale[i]);
+            if !set.frame {
+                return c;
+            }
+            // 板の端は、少し欠ける
+            let (x, y) = ((i % w) as f32 / ppm, (i / w) as f32 / ppm);
+            let e = x.min(y).min(w as f32 / ppm - x).min(h as f32 / ppm - y);
+            c * smooth(0.0, 0.25, e - 0.7 * fbm(x * 0.25, y * 0.25, 88, 3) + 0.1)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_agrees_with_checking_every_triangle() {
+        let r = |i: i32, k: u32| hash(i, 7, k) * 10.0;
+        let tri: Vec<([V3; 3], u32)> = (0..60_000)
+            .map(|i| {
+                let c = v3(r(i, 1), r(i, 2), r(i, 3));
+                (std::array::from_fn(|k| c + v3(r(i, 4 + k as u32), r(i, 8 + k as u32), r(i, 12 + k as u32)) * 0.03), (i % 3) as u32)
+            })
+            .collect();
+        let thin = [0.0, 0.5, 0.0];
+        let all = Ki::new(tri.clone());
+        // 1 枚ずつの木を順に通した答えと比べる
+        for i in 0..12 {
+            let (o, d) = (v3(r(i, 21), r(i, 22), -1.0), (v3(r(i, 23), r(i, 24), 11.0) - v3(r(i, 21), r(i, 22), -1.0)).unit());
+            let one: f32 = tri.iter().map(|t| Ki::new(vec![*t]).pass(o, d, 5.0, &thin)).product();
+            let one = if one < 0.02 { 0.0 } else { one };
+            assert!((all.pass(o, d, 5.0, &thin) - one).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn darkness_follows_the_setting() {
+        let x: Vec<f32> = (0..1000).map(|i| (i as f32 / 1000.0).powi(2)).collect();
+        let mean = |w: f32| {
+            let g = gamma(&x, w);
+            x.iter().map(|&x| level(x, g)).sum::<f32>() / 1000.0
+        };
+        assert!((mean(0.3) - 0.3).abs() < 0.01 && (mean(0.5) - 0.5).abs() < 0.01);
+    }
+}

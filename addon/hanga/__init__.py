@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Hanga: 場面を主版 1 枚と色版 4 枚に彫り、和紙に摺り重ねる Blender のレンダーエンジン。"""
+"""Hanga: 場面を版に彫り、和紙に摺り重ねる Blender のレンダーエンジン。"""
 
 import atexit
 import os
@@ -63,6 +63,17 @@ FORCE = "ばれんで摺る力。弱いと紙の山と木目だけに付いて�
 
 
 class HangaScene(bpy.types.PropertyGroup):
+    sakufu: EnumProperty(
+        name="作風",
+        items=[
+            ("NISHIKIE", "錦絵", "主版 1 枚と色版 4 枚で摺る、色の浮世絵"),
+            ("SHIRO", "白黒の木版", "真っ黒な板 1 枚から、光の当たる所だけを丸刀で彫り起こす"),
+        ],
+        default="NISHIKIE",
+    )
+    haba: FloatProperty(name="丸刀の幅 (mm)", description="彫り跡の間隔。小さいほど細かい絵になる", default=1.15, min=0.5, soft_max=4.0, max=10.0)
+    kuro: FloatProperty(name="黒の量", description="彫らずに残す黒の多さ。場面の明るさによらず、絵全体がこの量に近づくように自動で合わせる", default=0.4, min=0.0, max=1.0)
+    kage_akarusa: FloatProperty(name="影の中の明るさ", description="光の届かない所を、空の開けた方からの弱い光でどれだけ彫るか。0 なら影は真っ黒", default=0.16, min=0.0, max=1.0)
     recipe: EnumProperty(
         name="摺り",
         description="版ごとの絵具の組み合わせ。選ぶと、下の絵具と濃さが入れ替わる",
@@ -246,7 +257,7 @@ SWAP = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], np.fl
 def material_bytes(m):
     """素材 1 つ分。m は評価後の素材か None"""
     if m is None:
-        return struct.pack("<3f7I", 0.8, 0.8, 0.8, 1, 0, 1, 1, 3, 0, 3)
+        return struct.pack("<3f7If", 0.8, 0.8, 0.8, 1, 0, 1, 1, 3, 0, 3, 0.0)
     return struct.pack("<3f", *base_color(m)) + plate_bytes(m.original)
 
 
@@ -256,7 +267,56 @@ def plate_bytes(m):
     # 自動では、光を通す素材（半透明 BSDF）のうち、平らで広い物だけを透かす
     thin = m.node_tree and any(n.type == "BSDF_TRANSLUCENT" for n in m.node_tree.nodes)
     sukeru = {"AUTO": 2 if thin else 0, "ON": 1, "OFF": 0}[h.sukeru]
-    return struct.pack("<7I", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi], sukeru, HORISEN_NO[h.horisen])
+    return struct.pack("<7If", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi], sukeru, HORISEN_NO[h.horisen], glow(m))
+
+
+def luminance(c):
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
+def glow(m):
+    """素材が自分で光る強さ。照らされた面の明るさ（W/m²）と比べられるようにする"""
+    out = 0.0
+    for n in m.node_tree.nodes if m.node_tree else ():
+        if n.type == "EMISSION" and n.outputs[0].is_linked:
+            c, k = n.inputs["Color"], n.inputs["Strength"].default_value
+        elif n.type == "BSDF_PRINCIPLED" and "Emission Strength" in n.inputs:
+            c, k = n.inputs["Emission Color"], n.inputs["Emission Strength"].default_value
+        else:
+            continue
+        out = max(out, luminance(socket_color(c) or (1.0, 1.0, 1.0)) * k)
+    return out * np.pi
+
+
+LIGHT_NO = {"POINT": 0, "SUN": 1, "AREA": 2, "SPOT": 3}
+
+
+def read_light(mw, d):
+    """光 1 つ: (種類, 位置か光の来る向き, 照らす向き, 1 m 先での強さ, 大きさ, スポットの外と内の余弦)。座標はワールド"""
+    m = np.array(mw, np.float64)
+    back = m[:3, 2] / max(np.linalg.norm(m[:3, 2]), 1e-9)
+    e = d.energy * 2.0 ** getattr(d, "exposure", 0.0) * luminance(d.color)
+    co = ci = -1.0
+    if d.type == "SUN":
+        return 1, back, -back, e, float(np.tan(d.angle / 2)), co, ci
+    size = getattr(d, "shadow_soft_size", 0.0)
+    if d.type == "AREA":
+        size = (d.size + (d.size_y if d.shape in {"RECTANGLE", "ELLIPSE"} else d.size)) / 4
+        e /= np.pi
+    else:
+        e /= 4 * np.pi
+    if d.type == "SPOT":
+        co = float(np.cos(d.spot_size / 2))
+        ci = co + (1.0 - co) * d.spot_blend
+    return LIGHT_NO[d.type], m[:3, 3], -back, e, size, co, ci
+
+
+def light_bytes(view, lights):
+    out = struct.pack("<I", len(lights))
+    for kind, p, n, e, r, co, ci in lights:
+        q = view[:3, :3] @ p + (0.0 if kind == 1 else view[:3, 3])
+        out += struct.pack("<I10f", kind, *q, *(view[:3, :3] @ n), e, r, co, ci)
+    return out
 
 
 def cut_plan(depsgraph):
@@ -321,7 +381,7 @@ def cut_above(p, n, z, limit):
 
 def gather(depsgraph, view, cache, keep):
     """場面の形を view の座標で集める。keep(インスタンス, 物, 行列) が偽の物は省く。
-    返すのは、形のバイト列の並び、素材（評価後。None もある）、サンの向き（ワールド）"""
+    返すのは、形のバイト列の並び、素材（評価後。None もある）、サンの向き（ワールド）、光の並び"""
     mats, mat_no = [], {}
 
     def material(m):
@@ -332,11 +392,13 @@ def gather(depsgraph, view, cache, keep):
         return mat_no[key]
 
     pos, nor, tri_mat, tri_obj, strokes = [], [], [], [], []
-    sun, cuts = None, cut_plan(depsgraph)
+    sun, lights, cuts = None, [], cut_plan(depsgraph)
     for no, inst in enumerate(depsgraph.object_instances):
         ob = inst.object
         if ob.type == "LIGHT" and ob.data.type == "SUN" and sun is None:
             sun = np.array(inst.matrix_world, np.float64)[:3, 2]
+        if ob.type == "LIGHT" and ob.data.type in LIGHT_NO and ob.data.energy > 0.0:
+            lights.append(read_light(inst.matrix_world, ob.data))
         if not inst.show_self or ob.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META", "CURVES"}:
             continue
         mw = view @ np.array(inst.matrix_world, np.float64)
@@ -386,7 +448,7 @@ def gather(depsgraph, view, cache, keep):
     out.append(struct.pack("<I", len(strokes)))
     for p in strokes:
         out += [struct.pack("<I", len(p)), p.tobytes()]
-    return out, mats, sun
+    return out, mats, sun, lights
 
 
 def light_from(view, sun):
@@ -394,7 +456,7 @@ def light_from(view, sun):
     return view[:3, :3] @ sun if sun is not None else np.array([-0.55, -0.6, 0.6])
 
 
-def conditions(hs, size, margin, flags, vm, persp, proj, near, view, sun, mats):
+def conditions(hs, size, margin, flags, vm, persp, proj, near, view, sun, lights, mats):
     """描く条件。並びは src/blender.rs の draw と同じ。vm は形の座標からカメラの座標への行列、view はワールドから"""
     light = light_from(view, sun)
     out = struct.pack("<3I2fI", 0x31474E48, *size, hs.paper, margin, flags)
@@ -405,6 +467,8 @@ def conditions(hs, size, margin, flags, vm, persp, proj, near, view, sun, mats):
     kage = {"AUTO": 1 if sun is not None else 0, "ON": 2, "OFF": 0}[hs.kage]
     out += struct.pack("<2I", SKY_NO[hs.sky], kage)
     out += struct.pack("<20f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.line, hs.crease, hs.yokuyo, hs.hoso, hs.iro, hs.boka, hs.sen, hs.kasumi, hs.kasumi_futosa, hs.kasumi_oku, hs.kasumi_katachi, hs.enkin, *view[:3, 0])
+    shiro = hs.sakufu == "SHIRO"
+    out += struct.pack("<I3f", shiro, hs.haba, hs.kuro, hs.kage_akarusa) + light_bytes(view, lights if shiro else [])
     for i in range(5):
         out += struct.pack("<I2f", INK_NO[getattr(hs, f"ink{i}")], getattr(hs, f"amount{i}"), getattr(hs, f"force{i}"))
     return out + struct.pack("<I", len(mats)) + b"".join(mats)
@@ -433,13 +497,19 @@ def export(depsgraph, width, height, path):
     persp = cam.data.type == "PERSP"
     # 枠の外にあっても、影が枠の中に落ちる物は送る
     ray = None
-    if hs.kage != "OFF":
+    if hs.kage != "OFF" or hs.sakufu == "SHIRO":
         sun = next((np.array(i.matrix_world, np.float64)[:3, 2] for i in depsgraph.object_instances if i.object.type == "LIGHT" and i.object.data.type == "SUN"), None)
         if sun is not None or hs.kage == "ON":
             ray = light_from(view, sun)
-    geo, mats, sun = gather(depsgraph, view, {}, lambda _i, ob, mw: hs.enkin > 0.0 or not outside(ob, mw, proj, persp, ray))
+    # 白黒の木版では、枠の外の壁や屋根も光をさえぎる。遠くの木の葉のような、小さな物は省く
+    shiro = hs.sakufu == "SHIRO"
+
+    def keep(_i, ob, mw):
+        return hs.enkin > 0.0 or shiro and large(ob, mw) or not outside(ob, mw, proj, persp, ray)
+
+    geo, mats, sun, lights = gather(depsgraph, view, {}, keep)
     with open(path, "wb") as f:
-        f.write(conditions(hs, (width, height), hs.margin, 1, np.eye(4), persp, proj, cam.data.clip_start, view, sun, [material_bytes(m) for m in mats]))
+        f.write(conditions(hs, (width, height), hs.margin, 1, np.eye(4), persp, proj, cam.data.clip_start, view, sun, lights, [material_bytes(m) for m in mats]))
         f.writelines(geo)
 
 
@@ -494,6 +564,12 @@ def outside(ob, mw, proj, persp, ray=None):
     if not persp:
         u, v = proj[0][0] * x + proj[0][3], proj[1][1] * z + proj[1][3]
     return bool((y < 0).all() or (u > w).all() or (u < -w).all() or (v > w).all() or (v < -w).all())
+
+
+def large(ob, mw):
+    """カメラからの距離に比べて、大きな物か"""
+    c = np.array(ob.bound_box, np.float64) @ mw[:3, :3].T + mw[:3, 3]
+    return bool(np.linalg.norm(c.max(axis=0) - c.min(axis=0)) > 0.1 * np.linalg.norm(c.mean(axis=0)))
 
 
 def polylines(me):
@@ -620,7 +696,7 @@ class Preview:
         self.proc = None
         self.closed = self.redraw = self.moving = False
         self.geo_dirty = self.mat_dirty = True
-        self.shapes, self.mats, self.colors, self.sun = {}, [], [], None
+        self.shapes, self.mats, self.colors, self.sun, self.lights = {}, [], [], None, []
         self.local = None
         self.sent = self.last = None
         self.changed = self.lost = 0.0
@@ -663,7 +739,7 @@ class Preview:
                 o = (inst.parent if inst.is_instance else ob).original
                 return o.visible_in_viewport_get(space)
 
-            geo, mats, self.sun = gather(depsgraph, np.eye(4), self.shapes, keep)
+            geo, mats, self.sun, self.lights = gather(depsgraph, np.eye(4), self.shapes, keep)
             # 評価後の素材はすぐ無効になるので、番号で覚える
             self.mats = [m.original.session_uid if m else None for m in mats]
             self.geo_dirty, self.mat_dirty = False, True
@@ -699,7 +775,7 @@ class Preview:
         size = [max(1, round(v * k)) for v in rect[2:]]
 
         def make(size, flags):
-            return conditions(hs, size, margin, flags, view, persp, win, near, view, self.sun, mats)
+            return conditions(hs, size, margin, flags, view, persp, win, near, view, self.sun, self.lights, mats)
 
         full = make(size, flags | 4)
         self.rect = rect
@@ -858,6 +934,17 @@ class HANGA_PT_suri(Panel, bpy.types.Panel):
             b.label(text="ビュー変換で色が変わります", icon="ERROR")
             b.operator("hanga.use_standard")
         c.use_property_split = True
+        c.prop(h, "sakufu")
+        if h.sakufu == "SHIRO":
+            c.prop(h, "sky")
+            col = c.column(align=True)
+            col.prop(h, "ink0", text="墨")
+            r = col.row(align=True)
+            r.use_property_split = False
+            r.prop(h, "amount0", slider=True)
+            r.prop(h, "force0", slider=True)
+            c.prop(h, "mura", slider=True)
+            return
         c.prop(h, "recipe")
         c.prop(h, "sky")
         for i in range(5):
@@ -877,7 +964,8 @@ class HANGA_PT_hori(Panel, bpy.types.Panel):
     def draw(self, context):
         c, h = self.layout, context.scene.hanga
         c.use_property_split = True
-        for p in ("line", "yokuyo", "hoso", "crease", "iro", "boka", "kage", "sen", "enkin"):
+        nishikie = ("line", "yokuyo", "hoso", "crease", "iro", "boka", "kage", "sen", "enkin")
+        for p in ("haba", "kuro", "kage_akarusa", "line", "hoso", "crease", "enkin") if h.sakufu == "SHIRO" else nishikie:
             c.prop(h, p)
         c.prop(h, "kasumi")
         if h.kasumi:
@@ -914,6 +1002,10 @@ class HANGA_PT_material(Panel, bpy.types.Panel):
             c.prop(n.inputs["Base Color"], "default_value", text="色")
         else:
             c.prop(m, "diffuse_color", text="色")
+        if s.sakufu == "SHIRO":
+            for p in ("line", "sukeru", "horisen"):
+                c.prop(h, p)
+            return
         c.prop(h, "auto")
         if not h.auto:
             col = c.column(heading="彫る版", align=True)

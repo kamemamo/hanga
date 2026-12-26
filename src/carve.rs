@@ -288,7 +288,7 @@ fn finish(p: Vec<(f32, f32)>, wd: Vec<f32>, ppm: f32, seed: f32) -> (Vec<(f32, f
 }
 
 /// 線の、ほかの物に隠れていない部分
-fn visible(s: &Stroke, v: &View) -> Vec<Vec<(f32, f32)>> {
+pub fn visible(s: &Stroke, v: &View) -> Vec<Vec<(f32, f32)>> {
     let mut runs = vec![];
     let mut cur: Vec<(f32, f32)> = vec![];
     let mut put = |c: &mut Vec<(f32, f32)>| {

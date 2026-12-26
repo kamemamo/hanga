@@ -51,6 +51,8 @@ struct Material {
     sukeru: u32,
     /// 面の丸みに沿う線。0 なし、1 形に沿う、2 軸を巻く、3 自動（遠くの大きな物に、形に沿う線）
     horisen: u32,
+    /// 自分で光る強さ（白黒の木版だけで使う）
+    hikaru: f32,
 }
 
 /// 版の組み合わせごとの、摺り上がりの色（線形の sRGB）。彫る版は摺る力では変わらないので、ふつうの力（1）で比べる
@@ -242,6 +244,8 @@ pub struct Geometry {
     strokes: Vec<Vec<V3>>,
     /// 折れ目の角度と、その角度で分けた面
     parts: Option<(f32, Vec<u32>)>,
+    /// 光をさえぎる物を探す木（白黒の木版だけで使う）
+    ki: Option<crate::shiro::Ki>,
 }
 
 fn pt(a: &[u32], i: usize) -> V3 {
@@ -258,7 +262,7 @@ impl Geometry {
             let a = r.arr(n * 3)?;
             strokes.push((0..n).map(|i| pt(&a, i * 3)).collect());
         }
-        Ok(Geometry { pos, nor, tm, to, strokes, parts: None })
+        Ok(Geometry { pos, nor, tm, to, strokes, parts: None, ki: None })
     }
 }
 
@@ -333,6 +337,15 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let [dan, futosa, oku, tane] = r.fs()?;
     // 浮世絵の遠近の強さと、場面の東の向き
     let [enkin, ex, ey, ez] = r.fs()?;
+    // 作風: 0 錦絵、1 白黒の木版。続けて、丸刀の幅、黒の量、影の中の明るさ、光の並び
+    let shiro = r.u()? == 1;
+    let [haba, kuro, kage_no] = r.fs()?;
+    let mut hikari = vec![];
+    for _ in 0..r.u()? {
+        let kind = r.u()?;
+        let [px, py, pz, nx, ny, nz, e, rr, co, ci] = r.fs()?;
+        hikari.push(crate::shiro::Hikari { kind, p: v3(px, py, pz), n: v3(nx, ny, nz), e, r: rr, cos: (co, ci) });
+    }
     let mut inks = [sumi(); N];
     let mut force = [1.0; N];
     for (k, f) in inks.iter_mut().zip(force.iter_mut()) {
@@ -345,7 +358,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     for _ in 0..r.u()? {
         let rgb = r.fs()?;
         let (auto, mask, line, shade, bokashi, sukeru, horisen) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
-        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen });
+        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen, hikaru: r.f()? });
     }
     let mut own = None;
     let geo = match geo {
@@ -364,7 +377,13 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         };
         let (mut a, mut b) = (get(&geo.pos, 1.0), get(&geo.nor, 0.0));
         let mut l: Vec<Vec<V3>> = geo.strokes.iter().map(|l| get(&l.iter().flat_map(|p| [p.x, p.y, p.z].map(f32::to_bits)).collect::<Vec<_>>(), 1.0)).collect();
+        // 点の光は、いっしょに動く灯籠や行灯の中に残す
+        let n = l.len();
+        l.extend(hikari.iter().map(|h| if h.kind == 1 { vec![] } else { vec![h.p; 2] }));
         crate::enkin::warp(&mut a, &mut b, &geo.to, &mut l, v3(ex, ey, ez), v3(up_x, up_y, up_z), (p[0], p[3], p[4]), enkin);
+        for (h, l) in hikari.iter_mut().zip(l.drain(n..)) {
+            h.p = l.first().copied().unwrap_or(h.p);
+        }
         let put = |a: Vec<V3>| -> Vec<u32> { a.par_iter().flat_map_iter(|p| [p.x, p.y, p.z].map(f32::to_bits)).collect() };
         warped = Some((put(a), put(b), l));
         vm = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -550,7 +569,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let bin: Vec<f32> = lit.iter().map(|&l| (l < 0.05) as u8 as f32).collect();
     let dark: Vec<bool> = blur(&bin, w, h, 0.35 * ppm).iter().map(|&b| b > 0.5).collect();
     let mut shade = vec![];
-    if kage > 0 {
+    if kage > 0 && !shiro {
         let tri = |t: usize| std::array::from_fn(|k| move_(pt(pos, t * 9 + k * 3)));
         shade = shadow(&v, &mats, &mat, &lit, light, kage == 1, nt, tri);
     }
@@ -638,7 +657,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             .collect();
         // 霞は、紙の地を残すだけの、線のない面
         let no = mats.len() as u32;
-        mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0 });
+        mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0, hikaru: 0.0 });
         set.push([0, 0]);
         span.push((0.0, hmm));
         auto.push(Boka::Off);
@@ -657,6 +676,91 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
                 }
             }
         }
+    }
+
+    if shiro {
+        use crate::shiro::*;
+        let new = || Ki::new((0..nt).into_par_iter().map(|t| (std::array::from_fn(|k| pt(pos, t * 9 + k * 3)), tm[t])).collect());
+        let ki = if warped.is_some() { &new() } else { geo.ki.get_or_insert_with(new) };
+        // カメラの座標から、形の座標へ戻す。vm は向きと位置だけを変える
+        let inn = |p: V3, o: f32| {
+            let q = v3(p.x - vm[3] * o, p.y - vm[7] * o, p.z - vm[11] * o);
+            if same { p } else { v3(vm[0] * q.x + vm[4] * q.y + vm[8] * q.z, vm[1] * q.x + vm[5] * q.y + vm[9] * q.z, vm[2] * q.x + vm[6] * q.y + vm[10] * q.z) }
+        };
+        let of = |t: usize| -> [V3; 3] { std::array::from_fn(|k| move_(pt(pos, t * 9 + k * 3))) };
+        // 細かい面の集まり（木の葉など）は、物ごと、素材ごとにまとめて彫る
+        const OBJ: u32 = 1 << 30;
+        let mut wide: HashMap<u32, u32> = HashMap::new();
+        for i in (0..w * h).filter(|&i| face[i] != u32::MAX) {
+            *wide.entry(v.label[i]).or_default() += 1;
+            *wide.entry(geo.to[face[i] as usize] | OBJ).or_default() += 1;
+        }
+        let min = (10.0 * ppm * ppm) as u32;
+        let key: Vec<u32> = (0..w * h)
+            .into_par_iter()
+            .map(|i| {
+                if face[i] == u32::MAX || mat[i] == u32::MAX {
+                    return if mat[i] == kasumi.0 { KASUMI } else { SORA };
+                }
+                let o = geo.to[face[i] as usize] | OBJ;
+                if wide[&v.label[i]] >= min { v.label[i] } else if wide[&o] >= min { o } else { mat[i] | OBJ << 1 }
+            })
+            .collect();
+        // 物の軸。同じ物の三角形は続けて並んでいる
+        let mut axis: HashMap<u32, (V3, bool)> = HashMap::new();
+        let mut a = 0;
+        while a < nt {
+            let b = a + geo.to[a..].iter().take_while(|&&t| t == geo.to[a]).count();
+            if wide.contains_key(&(geo.to[a] | OBJ)) {
+                let p: Vec<V3> = (a..b).step_by(((b - a) / 20000).max(1)).flat_map(of).collect();
+                let x = crate::horisen::axis(p.iter().copied(), up);
+                // まっすぐ立つ柱も、軸は上になる。細長い物かどうかを、広がりで確かめる
+                let (lo, hi) = p.iter().map(|q| q.dot(x)).fold((f32::MAX, f32::MIN), |s, d| (s.0.min(d), s.1.max(d)));
+                let c = p.iter().fold(V3::default(), |s, &q| s + q) * (1.0 / p.len() as f32);
+                let r = p.iter().map(|&q| (q - c - x * (q - c).dot(x)).len()).fold(0.0, f32::max);
+                axis.insert(geo.to[a], (x, hi - lo > 4.0 * r));
+            }
+            a = b;
+        }
+        let men = |i: usize| -> Option<Men> {
+            if face[i] == u32::MAX {
+                return None;
+            }
+            let t = face[i] as usize;
+            let (p, q) = (crate::kage::point(&v, i), of(t));
+            let n: [V3; 3] = std::array::from_fn(|k| turn(pt(nor, t * 9 + k * 3)));
+            // 三角形の中の位置から、なめらかな面の向きを求める
+            let (e, f, g) = (q[1] - q[0], q[2] - q[0], p - q[0]);
+            let (ee, ef, ff, ge, gf) = (e.dot(e), e.dot(f), f.dot(f), g.dot(e), g.dot(f));
+            let det = ee * ff - ef * ef;
+            let (b, c) = if det > 0.0 { (((ff * ge - ef * gf) / det).clamp(0.0, 1.0), ((ee * gf - ef * ge) / det).clamp(0.0, 1.0)) } else { (0.0, 0.0) };
+            let flat = e.cross(f).unit();
+            let s = (n[0] * (1.0 - b - c) + n[1] * b + n[2] * c).unit();
+            let m = tm[t];
+            let a = axis.get(&geo.to[t]).and_then(|&(a, long)| match mats[m as usize].horisen {
+                1 => Some(a),
+                2 => Some(flat.cross(a)),
+                _ => long.then_some(a),
+            });
+            Some(Men { p, n: if s.dot(flat) < 0.0 { -s } else { s }, g: flat, a, mat: m })
+        };
+        if hikari.is_empty() {
+            hikari.push(Hikari { kind: 1, p: light, n: -light, e: 1.0, r: 0.01, cos: (0.0, 0.0) });
+        }
+        let zai: Vec<Zai> = mats.iter().map(|m| Zai { rgb: m.rgb, thin: m.sukeru != 0, line: m.line, hikaru: m.hikaru }).collect();
+        let set = Set { haba, kuro, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up };
+        let cut = hori(&v, men, &key, |k| k >= OBJ && k < KASUMI, ki, inn, &zai, &hikari, &bar, &strokes, &set);
+        let block = [Block { ink: vec![1.0; w * h], cut }];
+        if let Some(d) = dir {
+            std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
+            crate::save_blocks(d, &v, &block)?;
+        }
+        let mut sheet = Sheet::new(&v, touch, margin);
+        sheet.print(&v, &block[0], KEY, &inks[KEY], force[KEY], touch);
+        if let Some(d) = dir {
+            crate::save(&format!("{d}/suri_1.png"), sheet.w, sheet.h, &sheet.rgb8(), ppm)?;
+        }
+        return put(&sheet, output, rw, rh, sup);
     }
 
     let plan = BlenderPlan { v: &v, mat, dark, shadow: shade, bar: &bar, mats: &mats, set, span, auto, boka, ground, sky, line, power, near, kasumi };
@@ -689,6 +793,11 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             crate::save(&format!("{d}/suri_{}.png", n + 1), sheet.w, sheet.h, &sheet.rgb8(), ppm)?;
         }
     }
+    put(&sheet, output, rw, rh, sup)
+}
+
+/// 摺り上がりを、もとの大きさに縮めて書く
+fn put(sheet: &Sheet, output: &str, rw: usize, rh: usize, sup: usize) -> Result<(), String> {
     let lin = sheet.linear();
     // Blender の並び（下の行から、RGBA）で書く
     let k = 1.0 / (sup * sup) as f32;
