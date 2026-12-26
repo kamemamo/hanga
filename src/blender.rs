@@ -299,6 +299,12 @@ pub fn serve() {
     }
 }
 
+/// 見下ろす絵か。up は、カメラの座標（右・奥・上）で見た世界の上。見下ろすと、奥の向きの成分が負になる。
+/// 透視では、地平線の高さ hz が絵の上へすっかり外れたとき。平行投影には地平線がないので、傾き（約 12 度から）で決める
+fn looks_down(persp: bool, up: V3, hz: f32, hmm: f32) -> bool {
+    if persp { up.z > 0.0 && hz < -0.05 * hmm } else { up.y < -0.2 }
+}
+
 fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>) -> Result<(), String> {
     if r.u()? != 0x3147_4e48 {
         return Err("hanga の場面のファイルではありません".into());
@@ -406,8 +412,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let up = v3(up_x, up_y, up_z);
     let hmm = h as f32 / ppm;
     let hz = if persp && up.z.abs() > 1e-3 { (cam.cy + cam.fy * up.y / up.z) / ppm } else { hmm };
-    // 地平線が絵の上へすっかり外れるほど、見下ろしているか
-    let down = persp && up.z > 0.0 && hz < -0.05 * hmm || !persp && up.y > 0.2;
+    let down = looks_down(persp, up, hz, hmm);
     let hz = if hz.is_finite() { hz.clamp(hmm * 0.3, hmm) } else { hmm };
 
     let mut v = View { w, h, ppm, horizon: hz, label: vec![0; w * h], inv: vec![0.0; w * h], cam };
@@ -640,7 +645,9 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         kasumi = (no, vec![false; w * h]);
         for (k, o) in obi.iter().enumerate() {
             let s = crate::kasumi::shape(o, tane as i32 * 7 + k as i32, w, h, ppm, tall);
-            let d = if o.far == f32::MIN { close * 0.5 } else if persp { o.far.exp() } else { o.far.exp() - near + close };
+            // すべての物の前に出す帯は、inv がいちばん近い物の 2 倍になる所へ。平行投影の距離は負にもなるので、半分にはしない
+            let front = if persp { close * 0.5 } else { close - (v.cam.far - close) };
+            let d = if o.far == f32::MIN { front } else if persp { o.far.exp() } else { o.far.exp() - near + close };
             let inv = if persp { 1.0 / d } else { v.cam.far - d };
             for i in 0..w * h {
                 if s[i] && far[i] <= o.far {
@@ -948,6 +955,21 @@ mod tests {
             assert_eq!(nearest(lab(t[m as usize]), &t, 0), m);
         }
         assert_eq!(nearest(lab([0.0; 3]), &t, 4) & 4, 4);
+    }
+
+    #[test]
+    fn looks_down_only_when_tilted_down() {
+        // deg だけ見下ろすカメラから見た、世界の上。透視は、縦の画角がおよそ 27 度、絵の高さが 200 mm
+        let see = |persp: bool, deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            looks_down(persp, v3(0.0, -s, c), 100.0 - 417.0 * s / c, 200.0)
+        };
+        for persp in [false, true] {
+            assert!(see(persp, 40.0) && see(persp, 80.0));
+            assert!(!see(persp, 5.0) && !see(persp, 0.0) && !see(persp, -5.0) && !see(persp, -40.0));
+        }
+        // 真上から見下ろす平行投影
+        assert!(looks_down(false, v3(0.0, -1.0, 0.0), 200.0, 200.0));
     }
 
     #[test]
