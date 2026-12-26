@@ -176,7 +176,7 @@ def shape_changed(_self, _context):
 
 
 class HangaObject(bpy.types.PropertyGroup):
-    fukinuki: BoolProperty(name="屋根を外す（吹抜屋台）", description="この物の下にある部屋を、屋根を外して上から見せる。この物の範囲に真ん中が入る物を、同じ高さで切る", default=False, update=shape_changed)
+    fukinuki: BoolProperty(name="屋根を外す", description="この物の下にある部屋を、屋根を外して上から見せる。この物の範囲に真ん中が入る物を、同じ高さで切る", default=False, update=shape_changed)
     fukinuki_takasa: FloatProperty(name="切る高さ", description="足元からこの高さより上を切り取る。0 なら、屋根だけの物は軒の下端、家ぜんたいが 1 つの物なら 2.1 m", default=0.0, min=0.0, soft_max=10.0, subtype="DISTANCE", update=shape_changed)
 
 
@@ -877,12 +877,13 @@ class HANGA_PT_hori(Panel, bpy.types.Panel):
     def draw(self, context):
         c, h = self.layout, context.scene.hanga
         c.use_property_split = True
-        for p in ("line", "yokuyo", "hoso", "crease", "iro", "boka", "kage", "sen", "enkin", "plates_dir"):
+        for p in ("line", "yokuyo", "hoso", "crease", "iro", "boka", "kage", "sen", "enkin"):
             c.prop(h, p)
         c.prop(h, "kasumi")
         if h.kasumi:
             for p in ("kasumi_futosa", "kasumi_oku", "kasumi_katachi"):
                 c.prop(h, p)
+        c.prop(h, "plates_dir")
 
 
 class HANGA_PT_kami(Panel, bpy.types.Panel):
@@ -927,7 +928,7 @@ class HANGA_PT_material(Panel, bpy.types.Panel):
 
 
 class HANGA_PT_object(Panel, bpy.types.Panel):
-    bl_label = "版画（Hanga）"
+    bl_label = "吹抜屋台（Hanga）"
     bl_context = "object"
 
     @classmethod
