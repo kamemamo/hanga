@@ -39,6 +39,10 @@ pub struct Sheet {
     pub w: usize,
     pub h: usize,
     spec: Vec<Spec>,
+    /// 主版の墨が付いている所（0〜1）
+    sumi: Vec<f32>,
+    /// 墨の線が、後から摺る絵具をはじく強さ（0〜1）。0 だと、下を隠す絵具が線を覆う
+    pub hajiki: f32,
     ppm: f32,
     margin: f32,
 }
@@ -57,7 +61,7 @@ impl Sheet {
                 base.map(|b| b * f)
             })
             .collect();
-        Sheet { w, h, spec, ppm, margin }
+        Sheet { w, h, spec, sumi: vec![0.0; w * h], hajiki: 0.0, ppm, margin }
     }
 
     /// 版 p を、力 force（1 がふつう）で 1 回摺る
@@ -76,7 +80,8 @@ impl Sheet {
             let s = |i: f32, j: f32| if i < 0.0 || j < 0.0 || i >= v.w as f32 || j >= v.h as f32 { 0.0 } else { a[j as usize * v.w + i as usize] };
             lerp(lerp(s(fx, fy), s(fx + 1.0, fy), x - fx), lerp(s(fx, fy + 1.0), s(fx + 1.0, fy + 1.0), x - fx), y - fy)
         };
-        self.spec.par_iter_mut().enumerate().for_each(|(i, r)| {
+        let hajiki = self.hajiki;
+        self.spec.par_iter_mut().zip(self.sumi.par_iter_mut()).enumerate().for_each(|(i, (r, sumi))| {
             let (px, py) = ((i % w) as f32 + 0.5 - m, (i / w) as f32 + 0.5 - m);
             let (ux, uy) = (px - cx, py - cy);
             let (x, y) = (cx + ux - uy * rot + dx, cy + uy + ux * rot + dy);
@@ -105,7 +110,12 @@ impl Sheet {
             if !line {
                 q *= 1.0 + 0.16 * (1.0 + 1.5 * strong) * t.baren * smooth(0.95, 0.55, get(&soft, x, y));
             }
-            let q = (q * c).max(0.0);
+            let mut q = (q * c).max(0.0);
+            if line {
+                *sumi = c;
+            } else {
+                q *= 1.0 - hajiki * *sumi;
+            }
             for k in 0..B {
                 r[k] = lay(r[k], ink.k[k], ink.s[k], q);
             }

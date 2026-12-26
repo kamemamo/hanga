@@ -162,7 +162,8 @@ pub fn fill(q: [(f32, f32, f32); 3], w: usize, y_top: usize, inv: &mut [f32], mu
             }
             let near = a * q[0].2 + b * q[1].2 + c * q[2].2;
             let i = (y - y_top) * w + x;
-            if near > inv[i] {
+            // 同じ平面に重なった物は、いつも先に塗った方を残す（計算の誤差でまだらにしない）
+            if near > inv[i] + inv[i].abs() * 3e-6 {
                 inv[i] = near;
                 put(i, [a, b, c]);
             }

@@ -121,13 +121,14 @@ impl Plan for Sample<'_> {
     }
 }
 
-pub fn carve(plan: &impl Plan, strokes: &[Stroke], v: &View, frame: bool) -> Vec<Block> {
+/// power は筆の抑揚の強さ。0 なら、太さのそろった線
+pub fn carve(plan: &impl Plan, strokes: &[Stroke], v: &View, frame: bool, power: f32) -> Vec<Block> {
     let (w, h, ppm) = (v.w, v.h, v.ppm);
     let mut out = vec![];
 
     // 主版
     let mut key = vec![0.0f32; w * h];
-    for c in chains(plan, v) {
+    for c in chains(plan, v, power) {
         engrave(&mut key, w, h, &c.0, &c.1);
     }
     // 匡郭: 絵を囲む枠の線
@@ -178,7 +179,7 @@ pub fn carve(plan: &impl Plan, strokes: &[Stroke], v: &View, frame: bool) -> Vec
 }
 
 /// 面の境目をたどって、なめらかで太さに抑揚のある線にする
-fn chains(plan: &impl Plan, v: &View) -> Vec<(Vec<(f32, f32)>, Vec<f32>)> {
+fn chains(plan: &impl Plan, v: &View, power: f32) -> Vec<(Vec<(f32, f32)>, Vec<f32>)> {
     let (w, h, ppm) = (v.w as i32, v.h as i32, v.ppm);
     let at = |x: i32, y: i32| (y * w + x) as usize;
     // 境目の太さ（画素）を先に求めておく。横の辺（上と下の画素の間）と、縦の辺（左と右の画素の間）
@@ -245,12 +246,17 @@ fn chains(plan: &impl Plan, v: &View) -> Vec<(Vec<(f32, f32)>, Vec<f32>)> {
                         }
                         d = next[0];
                     }
-                    if p.len() as f32 > 0.7 * ppm {
+                    if power > 0.0 {
+                        res.push((p, wd));
+                    } else if p.len() as f32 > 0.7 * ppm {
                         res.push(finish(p, wd, ppm, res.len() as f32));
                     }
                 }
             }
         }
+    }
+    if power > 0.0 {
+        return crate::fude::brush(res, v.w, v.h, ppm, power);
     }
     res
 }

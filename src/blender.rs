@@ -46,6 +46,8 @@ struct Material {
     shade: bool,
     /// 0 なし、1 上が濃い、2 下が濃い
     bokashi: u32,
+    /// すぐ裏の物を透かすか。0 透かさない、1 透かす、2 平らで広い物（障子紙など）だけ透かす
+    sukeru: u32,
 }
 
 /// 版の組み合わせごとの、摺り上がりの色（線形の sRGB）。彫る版は摺る力では変わらないので、ふつうの力（1）で比べる
@@ -85,6 +87,8 @@ struct BlenderPlan<'a> {
     /// 画素 → 素材（空は u32::MAX）
     mat: Vec<u32>,
     dark: Vec<bool>,
+    /// 墨の線 1 本で彫る、細い物
+    bar: &'a [bool],
     mats: &'a [Material],
     /// 素材ごとの [明るい所の版, 陰の版]
     set: Vec<[u32; 2]>,
@@ -92,6 +96,7 @@ struct BlenderPlan<'a> {
     span: Vec<(f32, f32)>,
     sky: u32,
     line: f32,
+    power: f32,
     /// 線の太さの基準にする距離
     near: f32,
 }
@@ -134,6 +139,10 @@ impl Plan for BlenderPlan<'_> {
     fn line(&self, a: usize, b: usize, da: usize, db: usize) -> f32 {
         let v = self.v;
         let (ma, mb) = (self.mat[a], self.mat[b]);
+        // 細い物は、それ自体が線になる。手前の物に隠れる所だけは、手前の輪郭を彫る
+        if self.bar[a] && self.bar[b] || self.bar[if v.inv[a] >= v.inv[b] { a } else { b }] {
+            return 0.0;
+        }
         if ma == u32::MAX && mb == u32::MAX {
             return 0.0;
         }
@@ -153,7 +162,8 @@ impl Plan for BlenderPlan<'_> {
             return 0.0;
         }
         let far = if v.cam.persp { (self.near / d.max(1e-6)).powf(0.4).clamp(0.38, 1.15) } else { 1.0 };
-        self.line * far * if jump { 0.42 } else { 0.24 }
+        // 抑揚を強くするほど、輪郭と内側の線の差も広げる
+        self.line * far * if jump { 0.42 + 0.34 * self.power } else { 0.24 + 0.04 * self.power }
     }
 }
 
@@ -247,7 +257,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let sky = r.u()?;
     let [grain, baren, kami, zure, mura] = r.fs()?;
     let touch = Touch { grain, baren, paper: kami, zure, mura };
-    let [line, crease] = r.fs()?;
+    let [line, crease, power, hoso] = r.fs()?;
     let mut inks = [sumi(); N];
     let mut force = [1.0; N];
     for (k, f) in inks.iter_mut().zip(force.iter_mut()) {
@@ -259,8 +269,8 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let mut mats = vec![];
     for _ in 0..r.u()? {
         let rgb = r.fs()?;
-        let (auto, mask, line, shade, bokashi) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
-        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi });
+        let (auto, mask, line, shade, bokashi, sukeru) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
+        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru });
     }
     let mut own = None;
     let geo = match geo {
@@ -313,7 +323,9 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
 
     let mut v = View { w, h, ppm, horizon: hz, label: vec![0; w * h], inv: vec![0.0; w * h], cam };
     let mut mat = vec![u32::MAX; w * h];
+    let mut obj = vec![u32::MAX; w * h];
     let mut lit = vec![0.0f32; w * h];
+    let push = &push_back(pos, tm, &geo.to, &mats);
     // 先に、写る三角形だけを画面の上に投影しておく
     struct Flat {
         t: u32,
@@ -346,7 +358,12 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             let v = &v;
             (1..c.saturating_sub(1)).filter_map(move |k| {
                 let c = [poly[0], poly[k], poly[k + 1]];
-                let q = c.map(|c| v.project(c.0));
+                let mut q = c.map(|c| v.project(c.0));
+                let b = push[t];
+                if b > 0.0 {
+                    // 透ける紙は、前後を比べるときだけ少し奥にあるとみなす
+                    q = std::array::from_fn(|j| (q[j].0, q[j].1, if persp { 1.0 / (c[j].0.y + b) } else { q[j].2 - b }));
+                }
                 let out = |f: &dyn Fn(&(f32, f32, f32)) -> bool| q.iter().all(f);
                 if out(&|q| q.0 < 0.0) || out(&|q| q.1 < 0.0) || out(&|q| q.0 > w as f32) || out(&|q| q.1 > h as f32) {
                     return None;
@@ -361,12 +378,14 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         .par_chunks_mut(w * band)
         .zip(v.inv.par_chunks_mut(w * band))
         .zip(mat.par_chunks_mut(w * band).zip(lit.par_chunks_mut(w * band)))
+        .zip(obj.par_chunks_mut(w * band))
         .enumerate()
-        .for_each(|(b, ((label, inv), (mat, lit)))| {
+        .for_each(|(b, (((label, inv), (mat, lit)), obj))| {
             for f in &flats {
                 crate::view::fill(f.q, w, b * band, inv, |i, w| {
                     label[i] = part[f.t as usize];
                     mat[i] = tm[f.t as usize];
+                    obj[i] = geo.to[f.t as usize];
                     // 透視では、重みに奥行きの逆数を掛ける
                     let z: [f32; 3] = std::array::from_fn(|j| w[j] * f.z[j]);
                     lit[i] = (z[0] * f.n[0] + z[1] * f.n[1] + z[2] * f.n[2]) / (z[0] + z[1] + z[2]);
@@ -377,14 +396,24 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     // 小さな面をまとめたら、素材もまとめた先に合わせる（ラベル 0 は空）
     let old = v.label.clone();
     v.merge_small(0.5);
-    let mut owner: HashMap<u32, u32> = HashMap::new();
+    let mut owner: HashMap<u32, (u32, u32)> = HashMap::new();
     for i in 0..w * h {
-        owner.entry(old[i]).or_insert(mat[i]);
+        owner.entry(old[i]).or_insert((mat[i], obj[i]));
     }
     for i in 0..w * h {
         if v.label[i] != old[i] {
-            mat[i] = owner[&v.label[i]];
+            (mat[i], obj[i]) = owner[&v.label[i]];
         }
+    }
+    // 輪郭を彫れないほど細い物は、色を隣に譲って、墨の線にする
+    let k = (hoso * ppm).round() as u32;
+    let mut bar = vec![false; w * h];
+    if k >= 2 {
+        for o in obj.iter_mut().zip(&mat).filter(|(_, &m)| m != u32::MAX && !mats[m as usize].line).map(|x| x.0) {
+            *o = u32::MAX;
+        }
+        bar = crate::hoso::thin(&obj, &v.inv, w, h, k, 3.0 * ppm);
+        crate::hoso::give_way(&bar, &mut mat, w, h);
     }
 
     let table = combos(&inks, &order);
@@ -415,13 +444,20 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     // 透視では手前寄りの物の距離、平行投影では写っている幅
     let near = if persp { ds.get(ds.len() / 5).copied().unwrap_or(1.0) } else { w as f32 / cam.fx };
 
-    let plan = BlenderPlan { v: &v, mat, dark, mats: &mats, set, span, sky, line, near };
-    let blocks = carve(&plan, &strokes, &v, flags & 1 != 0);
+    let plan = BlenderPlan { v: &v, mat, dark, bar: &bar, mats: &mats, set, span, sky, line, power, near };
+    let mut blocks = carve(&plan, &strokes, &v, flags & 1 != 0, power);
+    if bar.iter().any(|&b| b) {
+        let m: Vec<f32> = bar.iter().map(|&b| b as u8 as f32).collect();
+        // 角を刃の分だけ丸める
+        let m = blur(&m, w, h, (0.10 * ppm).max(0.5));
+        blocks[KEY].cut.par_iter_mut().zip(&m).for_each(|(c, &m)| *c = c.max(smooth(0.30, 0.60, m)));
+    }
     if let Some(d) = dir {
         std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
         crate::save_blocks(d, &v, &blocks)?;
     }
     let mut sheet = Sheet::new(&v, touch, margin);
+    sheet.hajiki = 0.9 * power.min(1.0);
     for (n, &p) in order.iter().enumerate() {
         sheet.print(&v, &blocks[p], p, &inks[p], force[p], touch);
         if let Some(d) = dir {
@@ -447,6 +483,36 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         })
         .collect();
     std::fs::write(output, px).map_err(|e| format!("{output}: {e}"))
+}
+
+/// 透ける素材の三角形を、前後を比べるときにどれだけ奥へ下げるか（場面の長さ）
+fn push_back(pos: &[u32], tm: &[u32], to: &[u32], mats: &[Material]) -> Vec<f32> {
+    /// この深さまでの裏の物が透ける。障子の桟の奥行きは 2〜3 cm
+    const DEPTH: f32 = 0.03;
+    /// 紙とみなす広さ（平方 m）。木の葉も光を通すが、裏の枝は透かさない
+    const WIDE: f32 = 0.02;
+    let mut out = vec![0.0; tm.len()];
+    let mut a = 0;
+    while a < to.len() {
+        let b = (a..to.len()).find(|&t| to[t] != to[a]).unwrap_or(to.len());
+        let kind = |t: usize| mats[tm[t] as usize].sukeru;
+        if (a..b).any(|t| kind(t) != 0) {
+            let n = |t: usize| {
+                let p: [V3; 3] = std::array::from_fn(|k| pt(pos, t * 9 + k * 3));
+                (p[1] - p[0]).cross(p[2] - p[0]) * 0.5
+            };
+            let big = (a..b).map(n).max_by(|x, y| x.dot(*x).total_cmp(&y.dot(*y))).unwrap().unit();
+            let area: f32 = (a..b).map(|t| n(t).dot(n(t)).sqrt()).sum();
+            let flat = area >= WIDE && (a..b).all(|t| n(t).cross(big).dot(n(t).cross(big)).sqrt() <= 0.02 * area);
+            for t in a..b {
+                if kind(t) == 1 || (kind(t) == 2 && flat) {
+                    out[t] = DEPTH;
+                }
+            }
+        }
+        a = b;
+    }
+    out
 }
 
 /// 三角形を、角ばった折れ目で区切った面に分ける。面の番号は 1 から。同じ物の三角形は続けて並んでいる

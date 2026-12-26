@@ -106,6 +106,8 @@ class HangaScene(bpy.types.PropertyGroup):
     paper: FloatProperty(name="紙の横幅 (mm)", description="線の太さや木目の細かさは、この幅の紙での実寸で決まる", default=390.0, min=60.0, max=2000.0)
     margin: FloatProperty(name="余白 (mm)", default=13.0, min=0.0, max=100.0)
     line: FloatProperty(name="線の太さ", default=1.0, min=0.2, max=4.0)
+    yokuyo: FloatProperty(name="線の抑揚", description="筆の入り・太り・抜きの強さ。0 なら太さのそろった線", default=1.0, min=0.0, max=1.5)
+    hoso: FloatProperty(name="線 1 本にする細さ (mm)", description="紙の上でこれより細く、長い物は、輪郭を彫らずに墨の線 1 本にする。0 なら使わない", default=0.9, min=0.0, max=5.0)
     crease: FloatProperty(name="折れ目の角度", description="これより鋭く折れた所に線を彫る", default=0.7, min=0.05, max=3.14, subtype="ANGLE")
     grain: FloatProperty(name="木目", default=1.0, min=0.0, max=2.0)
     baren: FloatProperty(name="ばれん", default=1.0, min=0.0, max=2.0)
@@ -123,6 +125,12 @@ class HangaMaterial(bpy.types.PropertyGroup):
         name="ぼかし",
         items=[("NONE", "なし", ""), ("TOP", "上が濃い", ""), ("BOTTOM", "下が濃い", "")],
         default="NONE",
+    )
+    sukeru: EnumProperty(
+        name="裏を透かす",
+        description="障子紙のように、3 cm までのすぐ裏にある物を透かして見せる",
+        items=[("AUTO", "自動", "半透明 BSDF を使った、平らで広い物だけを透かす"), ("ON", "透かす", ""), ("OFF", "透かさない", "")],
+        default="AUTO",
     )
 
 
@@ -189,14 +197,17 @@ SWAP = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], np.fl
 def material_bytes(m):
     """素材 1 つ分。m は評価後の素材か None"""
     if m is None:
-        return struct.pack("<3f5I", 0.8, 0.8, 0.8, 1, 0, 1, 1, 0)
+        return struct.pack("<3f6I", 0.8, 0.8, 0.8, 1, 0, 1, 1, 0, 0)
     return struct.pack("<3f", *base_color(m)) + plate_bytes(m.original)
 
 
 def plate_bytes(m):
     h = m.hanga
     mask = sum(1 << i for i, on in enumerate(h.plates) if on)
-    return struct.pack("<5I", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi])
+    # 自動では、光を通す素材（半透明 BSDF）のうち、平らで広い物だけを透かす
+    thin = m.node_tree and any(n.type == "BSDF_TRANSLUCENT" for n in m.node_tree.nodes)
+    sukeru = {"AUTO": 2 if thin else 0, "ON": 1, "OFF": 0}[h.sukeru]
+    return struct.pack("<6I", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi], sukeru)
 
 
 def gather(depsgraph, view, cache, keep):
@@ -262,7 +273,7 @@ def conditions(hs, size, margin, flags, vm, persp, proj, near, view, sun, mats):
     out += struct.pack("<6f", proj[0][0], proj[0][2], proj[0][3], proj[1][1], proj[1][2], proj[1][3])
     out += struct.pack("<7f", near, *view[:3, 2], *light)
     out += struct.pack("<I", SKY_NO[hs.sky])
-    out += struct.pack("<7f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.line, hs.crease)
+    out += struct.pack("<9f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.line, hs.crease, hs.yokuyo, hs.hoso)
     for i in range(5):
         out += struct.pack("<I2f", INK_NO[getattr(hs, f"ink{i}")], getattr(hs, f"amount{i}"), getattr(hs, f"force{i}"))
     return out + struct.pack("<I", len(mats)) + b"".join(mats)
@@ -727,7 +738,7 @@ class HANGA_PT_hori(Panel, bpy.types.Panel):
     def draw(self, context):
         c, h = self.layout, context.scene.hanga
         c.use_property_split = True
-        for p in ("line", "crease", "plates_dir"):
+        for p in ("line", "yokuyo", "hoso", "crease", "plates_dir"):
             c.prop(h, p)
 
 
@@ -768,6 +779,7 @@ class HANGA_PT_material(Panel, bpy.types.Panel):
         c.prop(h, "line")
         c.prop(h, "shade")
         c.prop(h, "bokashi")
+        c.prop(h, "sukeru")
 
 
 CLASSES = (HangaScene, HangaMaterial, HangaRenderEngine, HANGA_OT_color, HANGA_PT_suri, HANGA_PT_hori, HANGA_PT_kami, HANGA_PT_material)

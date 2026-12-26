@@ -3,6 +3,8 @@
 
 mod blender;
 mod carve;
+mod fude;
+mod hoso;
 mod ink;
 mod math;
 mod scene;
@@ -98,6 +100,7 @@ fn main() {
     }
     let dir = std::env::args().nth(1).unwrap_or("out".into());
     let ppm: f32 = std::env::args().nth(2).map_or(8.0, |s| s.parse().expect("2 つめは 1 mm あたりの画素数"));
+    let power: f32 = std::env::args().nth(3).map_or(1.0, |s| s.parse().expect("3 つめは線の抑揚の強さ"));
     std::fs::create_dir_all(&dir).unwrap();
     let t0 = Instant::now();
 
@@ -107,13 +110,14 @@ fn main() {
     println!("見る: 三角形 {}、まとめた小さな面 {}、{:.2} 秒", sc.tris.len(), merged, t0.elapsed().as_secs_f32());
 
     let t = Instant::now();
-    let blocks = carve(&Sample::new(&sc, &v), &sc.strokes, &v, true);
+    let blocks = carve(&Sample::new(&sc, &v), &sc.strokes, &v, true, power);
     println!("彫る: {:.2} 秒", t.elapsed().as_secs_f32());
     save_blocks(&dir, &v, &blocks).unwrap();
     recipes().par_iter().for_each(|r| {
         for (suffix, touch) in [("", Touch::ON), ("_plain", Touch::OFF)] {
             let t = Instant::now();
             let mut s = Sheet::new(&v, touch, MARGIN);
+            s.hajiki = 0.9 * power.min(1.0);
             for (n, &p) in r.order.iter().enumerate() {
                 if let Some(ink) = &r.ink[p] {
                     s.print(&v, &blocks[p], p, ink, 1.0, touch);
