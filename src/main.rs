@@ -6,7 +6,6 @@ mod carve;
 mod enkin;
 mod fude;
 mod haishoku;
-mod hanshita;
 mod horisen;
 mod hoso;
 mod ink;
@@ -88,16 +87,7 @@ fn main() {
     // hanga render <場面> <出力> [版を書き出すフォルダ]: Blender のアドオンから使う
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).is_some_and(|s| s == "render") {
-        if let Err(e) = blender::run(&a[2], &a[3], a.get(4).map(|s| s.as_str()), None) {
-            eprintln!("エラー: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    // hanga horu <場面> <出力> <フォルダ> <いちばん細い線 mm> <鏡映し 0・1>: 版下を書き出し、その版で摺る
-    if a.get(1).is_some_and(|s| s == "horu") && a.len() == 7 {
-        let o = hanshita::Horu { dir: a[4].clone(), hoso: a[5].parse().unwrap_or(0.3), kagami: a[6] != "0" };
-        if let Err(e) = blender::run(&a[2], &a[3], None, Some(&o)) {
+        if let Err(e) = blender::run(&a[2], &a[3], a.get(4).map(|s| s.as_str())) {
             eprintln!("エラー: {e}");
             std::process::exit(1);
         }

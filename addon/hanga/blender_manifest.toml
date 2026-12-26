@@ -14,4 +14,4 @@ license = ["SPDX:GPL-3.0-or-later"]
 platforms = ["macos-arm64"]
 
 [permissions]
-files = "描く場面を一時フォルダに書き出し、選んだフォルダに版の絵と版下を書く"
+files = "描く場面を一時フォルダに書き出し、選んだフォルダに版の絵を書く"

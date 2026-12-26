@@ -2,7 +2,6 @@
 //! 色版の組み合わせは、素材の色にいちばん近く摺れるものを 16 通りから選ぶ。陰は、さらに版を重ねて付ける。
 
 use crate::carve::*;
-use crate::hanshita::{Horu, Nuri, FINE};
 use crate::haishoku::{assign, gap2, lab, Iro};
 use crate::ink::*;
 use crate::math::*;
@@ -268,8 +267,8 @@ fn open(path: &str) -> Result<Rd, String> {
 }
 
 /// F12: 条件と形を続けて書いた 1 つのファイルを描く
-pub fn run(input: &str, output: &str, dir: Option<&str>, horu: Option<&Horu>) -> Result<(), String> {
-    draw(&mut open(input)?, None, output, dir, horu)
+pub fn run(input: &str, output: &str, dir: Option<&str>) -> Result<(), String> {
+    draw(&mut open(input)?, None, output, dir)
 }
 
 /// プレビュー: 標準入力から 1 行ずつ頼まれて描く。1 行ごとに ok か err を返す
@@ -284,7 +283,7 @@ pub fn serve() {
         let res = match a[..] {
             ["geom", p] => open(p).and_then(|mut r| Geometry::read(&mut r)).map(|g| geo = Some(g)),
             ["draw", c, o] => match geo.as_mut() {
-                Some(g) => open(c).and_then(|mut r| draw(&mut r, Some(g), o, None, None)),
+                Some(g) => open(c).and_then(|mut r| draw(&mut r, Some(g), o, None)),
                 None => Err("形がまだ届いていません".into()),
             },
             _ => Err("知らない頼みです".into()),
@@ -300,7 +299,7 @@ pub fn serve() {
     }
 }
 
-fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>, horu: Option<&Horu>) -> Result<(), String> {
+fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>) -> Result<(), String> {
     if r.u()? != 0x3147_4e48 {
         return Err("hanga の場面のファイルではありません".into());
     }
@@ -329,10 +328,11 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>,
     // 浮世絵の遠近の強さと、場面の東の向き
     let [enkin, ex, ey, ez] = r.fs()?;
     let mut inks = [sumi(); N];
-    let mut nuri = [Nuri { kind: 0, amount: 1.0, force: 1.0 }; N];
-    for (k, n) in inks.iter_mut().zip(nuri.iter_mut()) {
-        *n = Nuri { kind: r.u()?, amount: r.f()?, force: r.f()? };
-        *k = pigment(n.kind, n.amount).ok_or("知らない絵具の番号です")?;
+    let mut force = [1.0; N];
+    for (k, f) in inks.iter_mut().zip(force.iter_mut()) {
+        let kind = r.u()?;
+        *k = pigment(kind, r.f()?).ok_or("知らない絵具の番号です")?;
+        *f = r.f()?;
     }
     let order = [KEY, KI, USU, BENI, KOI];
     let mut mats = vec![];
@@ -382,14 +382,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>,
         4 => fine.round(),
         _ => 1.0,
     };
-    let mut sup = (sup as usize).clamp(1, 4);
-    if horu.is_some() {
-        // 版下は輪郭がなめらかになるまで細かく彫る。大きすぎる絵では、メモリに収まる所まで
-        sup = sup.max(((FINE * paper / rw as f32).ceil() as usize).min(12));
-        while sup > 1 && rw * rh * sup * sup > 60_000_000 {
-            sup -= 1;
-        }
-    }
+    let sup = (sup as usize).clamp(1, 4);
     let ppm = (rw * sup) as f32 / paper;
     let m = (margin.clamp(0.0, paper * 0.2).min(rh as f32 / rw as f32 * paper * 0.2) * ppm) as usize;
     let margin = (m as f32 + 0.01) / ppm;
@@ -681,19 +674,13 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>,
         std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
         crate::save_blocks(d, &v, &blocks)?;
     }
-    if let Some(o) = horu {
-        crate::hanshita::write(o, &v, margin, &mut blocks, &nuri, &order)?;
-    }
     let mut sheet = Sheet::new(&v, touch, margin);
     sheet.hajiki = 0.9 * power.min(1.0);
     for (n, &p) in order.iter().enumerate() {
-        sheet.print(&v, &blocks[p], p, &inks[p], nuri[p].force, touch);
+        sheet.print(&v, &blocks[p], p, &inks[p], force[p], touch);
         if let Some(d) = dir {
             crate::save(&format!("{d}/suri_{}.png", n + 1), sheet.w, sheet.h, &sheet.rgb8(), ppm)?;
         }
-    }
-    if let Some(o) = horu {
-        crate::hanshita::small(&format!("{}/tameshi.png", o.dir), &sheet, ppm)?;
     }
     let lin = sheet.linear();
     // Blender の並び（下の行から、RGBA）で書く
