@@ -3,9 +3,14 @@
 
 mod blender;
 mod carve;
+mod enkin;
 mod fude;
+mod haishoku;
+mod horisen;
 mod hoso;
 mod ink;
+mod kage;
+mod kasumi;
 mod math;
 mod scene;
 mod suri;

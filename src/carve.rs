@@ -323,7 +323,7 @@ fn visible(s: &Stroke, v: &View) -> Vec<Vec<(f32, f32)>> {
 }
 
 /// 太さの変わる線を彫り残す
-fn engrave(img: &mut [f32], w: usize, h: usize, p: &[(f32, f32)], wd: &[f32]) {
+pub fn engrave(img: &mut [f32], w: usize, h: usize, p: &[(f32, f32)], wd: &[f32]) {
     for k in 0..p.len() - 1 {
         let (a, b) = (p[k], p[k + 1]);
         let (ra, rb) = (wd[k] * 0.5, wd[k + 1] * 0.5);

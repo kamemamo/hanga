@@ -2,6 +2,7 @@
 //! 色版の組み合わせは、素材の色にいちばん近く摺れるものを 16 通りから選ぶ。陰は、さらに版を重ねて付ける。
 
 use crate::carve::*;
+use crate::haishoku::{assign, gap2, lab, Iro};
 use crate::ink::*;
 use crate::math::*;
 use crate::scene::Stroke;
@@ -44,10 +45,12 @@ struct Material {
     plates: Option<u32>,
     line: bool,
     shade: bool,
-    /// 0 なし、1 上が濃い、2 下が濃い
+    /// 0 なし、1 上が濃い、2 下が濃い、3 自動
     bokashi: u32,
     /// すぐ裏の物を透かすか。0 透かさない、1 透かす、2 平らで広い物（障子紙など）だけ透かす
     sukeru: u32,
+    /// 面の丸みに沿う線。0 なし、1 形に沿う、2 軸を巻く、3 自動（遠くの大きな物に、形に沿う線）
+    horisen: u32,
 }
 
 /// 版の組み合わせごとの、摺り上がりの色（線形の sRGB）。彫る版は摺る力では変わらないので、ふつうの力（1）で比べる
@@ -64,22 +67,20 @@ fn combos(inks: &[Ink; N], order: &[usize; N]) -> [[f32; 3]; 16] {
     })
 }
 
-/// 色にいちばん近く摺れる組み合わせ。must の版は必ず使う
+/// 色（Oklab）にいちばん近く摺れる組み合わせ。must の版は必ず使う
 fn nearest(c: [f32; 3], table: &[[f32; 3]; 16], must: u32) -> u32 {
-    // 目の感じ方に近い Oklab の距離で比べる
-    let lab = |c: [f32; 3]| {
-        let c = c.map(|v| v.max(0.0));
-        let m = |a: [f32; 3]| (a[0] * c[0] + a[1] * c[1] + a[2] * c[2]).cbrt();
-        let (l, m, s) = (m([0.4122, 0.5363, 0.0515]), m([0.2119, 0.6807, 0.1074]), m([0.0883, 0.2817, 0.6300]));
-        [0.2105 * l + 0.7936 * m - 0.0041 * s, 1.9780 * l - 2.4286 * m + 0.4506 * s, 0.0259 * l + 0.7828 * m - 0.8087 * s]
-    };
-    let a = lab(c);
-    let d = |m: u32| {
-        let b = lab(table[m as usize]);
-        // 色みの違いは、明るさの違いより目立つので重くみる
-        (a[0] - b[0]).powi(2) + 3.0 * ((a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)) + 0.0004 * m.count_ones() as f32
-    };
+    let d = |m: u32| gap2(c, lab(table[m as usize])) + 0.0004 * m.count_ones() as f32;
     (0..16u32).filter(|m| m & must == must).min_by(|&x, &y| d(x).total_cmp(&d(y))).unwrap()
+}
+
+/// 自動のぼかしの付け方
+#[derive(Clone, Copy, PartialEq)]
+enum Boka {
+    Off,
+    /// 地面。色版 1 を、手前（絵の下）へ濃くする
+    Ground,
+    /// 遠くの大きな物。裾を薄くして、かすませる
+    Far,
 }
 
 struct BlenderPlan<'a> {
@@ -87,6 +88,8 @@ struct BlenderPlan<'a> {
     /// 画素 → 素材（空は u32::MAX）
     mat: Vec<u32>,
     dark: Vec<bool>,
+    /// 落ちる影（陰も含む）。彫らないときは空
+    shadow: Vec<bool>,
     /// 墨の線 1 本で彫る、細い物
     bar: &'a [bool],
     mats: &'a [Material],
@@ -94,11 +97,39 @@ struct BlenderPlan<'a> {
     set: Vec<[u32; 2]>,
     /// 素材ごとの、絵の中の上端と下端（mm）
     span: Vec<(f32, f32)>,
+    /// 素材ごとの、自動のぼかし
+    auto: Vec<Boka>,
+    /// 自動のぼかしの強さ
+    boka: f32,
+    /// 地面の写る上端（mm）
+    ground: f32,
     sky: u32,
     line: f32,
     power: f32,
     /// 線の太さの基準にする距離
     near: f32,
+    /// 霞の素材の番号と、霞の前に出ている画素。霞がなければ空
+    kasumi: (u32, Vec<bool>),
+}
+
+impl BlenderPlan<'_> {
+    /// 画素 i を彫る版の組み合わせと、影のために重ねた版（なければ 0）
+    fn mask(&self, i: usize) -> (u32, usize) {
+        let m = self.mat[i] as usize;
+        let [a, b] = self.set[m];
+        if !self.shadow.get(i).is_some_and(|&s| s && self.mats[m].shade) {
+            return (if self.dark[i] { b } else { a }, 0);
+        }
+        // 影は、どの色の上にも同じ藍を 1 枚重ねる。下の色が透けるので、影の中でも物が見分けられる。
+        // 色版 1 をもう使っている所と、手前へぼかす地面には、濃い色版 4 を薄く付ける
+        let p = if a >> (USU - 1) & 1 == 0 && self.auto[m] != Boka::Ground { USU } else { KOI };
+        (a | 1 << (p - 1), if a >> (p - 1) & 1 == 0 { p } else { 0 })
+    }
+    /// 遠くの大きな物が、絵の高さ y（mm）でどれだけかすむか
+    fn haze(&self, m: u32, y: f32) -> f32 {
+        let (a, b) = self.span[m as usize];
+        smooth(0.25, 1.0, (y - a) / (b - a).max(1e-3))
+    }
 }
 
 impl Plan for BlenderPlan<'_> {
@@ -110,7 +141,8 @@ impl Plan for BlenderPlan<'_> {
                 2 => p == USU || p == KOI,
                 _ => p == USU || p == KOI,
             },
-            m => self.set[m as usize][self.dark[i] as usize] >> (p - 1) & 1 == 1,
+            // 地面の手前のぼかしは、もとの版になくても色版 1 で付ける
+            m => self.mask(i).0 >> (p - 1) & 1 == 1 || p == USU && self.auto[m as usize] == Boka::Ground,
         }
     }
     fn ink(&self, p: usize, i: usize) -> f32 {
@@ -128,12 +160,29 @@ impl Plan for BlenderPlan<'_> {
                 _ => smooth(0.19, 0.01, u), // 一文字ぼかし
             };
         }
+        let (mask, over) = self.mask(i);
+        if over == p {
+            return if p == KOI { 0.30 } else { 0.85 };
+        }
         let (a, b) = self.span[m as usize];
         let t = (y - a) / (b - a).max(1e-3);
         match self.mats[m as usize].bokashi {
             1 => smooth(0.95, 0.0, t) * 0.92 + 0.08,
             2 => smooth(0.05, 1.0, t) * 0.92 + 0.08,
-            _ => 1.0,
+            _ => match self.auto[m as usize] {
+                Boka::Ground if p == USU => {
+                    // 1 枚の版の上で、地面ぜんたいを一度にぼかす
+                    let hmm = v.h as f32 / v.ppm;
+                    let u = smooth(lerp(self.ground, hmm, 0.25), hmm, y);
+                    if mask >> (p - 1) & 1 == 1 {
+                        1.0 - self.boka * 0.6 * (1.0 - u)
+                    } else {
+                        self.boka * 0.8 * u
+                    }
+                }
+                Boka::Far => 1.0 - self.boka * 0.75 * self.haze(m, y),
+                _ => 1.0,
+            },
         }
     }
     fn line(&self, a: usize, b: usize, da: usize, db: usize) -> f32 {
@@ -149,6 +198,17 @@ impl Plan for BlenderPlan<'_> {
         let has = |m: u32| m != u32::MAX && self.mats[m as usize].line;
         // 手前の物の設定に従う
         let front = if v.inv[a] >= v.inv[b] { ma } else { mb };
+        // 霞の縁には線を彫らず、霞の前に出た物の輪郭だけを彫る
+        let veil = (ma == self.kasumi.0) != (mb == self.kasumi.0);
+        let front = if veil {
+            let (o, m) = if ma == self.kasumi.0 { (b, mb) } else { (a, ma) };
+            if !self.kasumi.1[o] {
+                return 0.0;
+            }
+            m
+        } else {
+            front
+        };
         if !has(front) {
             return 0.0;
         }
@@ -157,11 +217,17 @@ impl Plan for BlenderPlan<'_> {
         let step = (v.inv[a] - v.inv[b]).abs() - (v.inv[a] - v.inv[da]).abs().max((v.inv[b] - v.inv[db]).abs());
         let n = v.inv[a].max(v.inv[b]);
         let d = v.dist(if v.inv[a] >= v.inv[b] { a } else { b });
-        let jump = sky || if v.cam.persp { step > n * 0.025 } else { step > self.near * 0.017 };
+        let jump = sky || veil || if v.cam.persp { step > n * 0.025 } else { step > self.near * 0.017 };
         if v.label[a] == v.label[b] && !jump {
             return 0.0;
         }
         let far = if v.cam.persp { (self.near / d.max(1e-6)).powf(0.4).clamp(0.38, 1.15) } else { 1.0 };
+        // かすむ所では、線も細く消えていく
+        let far = if self.auto[front as usize] == Boka::Far {
+            far * (1.0 - self.boka * 0.9 * self.haze(front, (a / v.w) as f32 / v.ppm)) * if jump { 1.0 } else { 1.0 - 0.6 * self.boka }
+        } else {
+            far
+        };
         // 抑揚を強くするほど、輪郭と内側の線の差も広げる
         self.line * far * if jump { 0.42 + 0.34 * self.power } else { 0.24 + 0.04 * self.power }
     }
@@ -245,19 +311,22 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     // 1 枠線を彫る、2 下描き（細かく彫らない）、4 プレビューの仕上げ（F12 より控えめに細かく彫る）
     let flags = r.u()?;
     // 形の座標 → カメラの座標（右・奥・上）
-    let vm: [f32; 12] = r.fs()?;
-    let same = vm == [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-    let turn = |p: V3| if same { p } else { v3(vm[0] * p.x + vm[1] * p.y + vm[2] * p.z, vm[4] * p.x + vm[5] * p.y + vm[6] * p.z, vm[8] * p.x + vm[9] * p.y + vm[10] * p.z) };
-    let move_ = |p: V3| if same { p } else { turn(p) + v3(vm[3], vm[7], vm[11]) };
+    let mut vm: [f32; 12] = r.fs()?;
     let persp = r.u()? == 1;
     // 投影行列の要る所だけ: x = p0 X + p1 Z' + p2、y = p3 Y + p4 Z' + p5（透視なら奥行きで割る。Z' = −奥行き）
     let p: [f32; 6] = r.fs()?;
     let [near, up_x, up_y, up_z] = r.fs()?;
     let light = V3::unit(v3(r.f()?, r.f()?, r.f()?));
     let sky = r.u()?;
+    // 落ちる影: 0 なし、1 絵の大半が影になるときはやめる、2 いつも
+    let kage = r.u()?;
     let [grain, baren, kami, zure, mura] = r.fs()?;
     let touch = Touch { grain, baren, paper: kami, zure, mura };
-    let [line, crease, power, hoso] = r.fs()?;
+    let [line, crease, power, hoso, iro, boka, sen] = r.fs()?;
+    // すやり霞: 段の数（0 なら出さない）、太さ、最初の帯を立てる奥行き（0 なら自動）、形の番号
+    let [dan, futosa, oku, tane] = r.fs()?;
+    // 浮世絵の遠近の強さと、場面の東の向き
+    let [enkin, ex, ey, ez] = r.fs()?;
     let mut inks = [sumi(); N];
     let mut force = [1.0; N];
     for (k, f) in inks.iter_mut().zip(force.iter_mut()) {
@@ -269,8 +338,8 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let mut mats = vec![];
     for _ in 0..r.u()? {
         let rgb = r.fs()?;
-        let (auto, mask, line, shade, bokashi, sukeru) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
-        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru });
+        let (auto, mask, line, shade, bokashi, sukeru, horisen) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
+        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen });
     }
     let mut own = None;
     let geo = match geo {
@@ -280,13 +349,31 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     if geo.parts.as_ref().is_none_or(|p| p.0 != crease) {
         geo.parts = Some((crease, parts(&geo.pos, &geo.tm, &geo.to, crease)));
     }
-    let (pos, nor, tm, part) = (&geo.pos, &geo.nor, &geo.tm, &geo.parts.as_ref().unwrap().1);
+    // 浮世絵の遠近: 物の形を場面の中で変えてから、いつもどおりに見る
+    let mut warped = None;
+    if enkin > 0.0 && persp {
+        let get = |a: &[u32], o: f32| -> Vec<V3> {
+            let go = |p: V3| v3(vm[0] * p.x + vm[1] * p.y + vm[2] * p.z + vm[3] * o, vm[4] * p.x + vm[5] * p.y + vm[6] * p.z + vm[7] * o, vm[8] * p.x + vm[9] * p.y + vm[10] * p.z + vm[11] * o);
+            (0..a.len() / 3).into_par_iter().map(|i| go(pt(a, i * 3))).collect()
+        };
+        let (mut a, mut b) = (get(&geo.pos, 1.0), get(&geo.nor, 0.0));
+        let mut l: Vec<Vec<V3>> = geo.strokes.iter().map(|l| get(&l.iter().flat_map(|p| [p.x, p.y, p.z].map(f32::to_bits)).collect::<Vec<_>>(), 1.0)).collect();
+        crate::enkin::warp(&mut a, &mut b, &geo.to, &mut l, v3(ex, ey, ez), v3(up_x, up_y, up_z), (p[0], p[3], p[4]), enkin);
+        let put = |a: Vec<V3>| -> Vec<u32> { a.par_iter().flat_map_iter(|p| [p.x, p.y, p.z].map(f32::to_bits)).collect() };
+        warped = Some((put(a), put(b), l));
+        vm = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    }
+    let same = vm == [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let turn = |p: V3| if same { p } else { v3(vm[0] * p.x + vm[1] * p.y + vm[2] * p.z, vm[4] * p.x + vm[5] * p.y + vm[6] * p.z, vm[8] * p.x + vm[9] * p.y + vm[10] * p.z) };
+    let move_ = |p: V3| if same { p } else { turn(p) + v3(vm[3], vm[7], vm[11]) };
+    let (pos, nor, lines) = warped.as_ref().map_or((&geo.pos, &geo.nor, &geo.strokes), |w| (&w.0, &w.1, &w.2));
+    let (tm, part) = (&geo.tm, &geo.parts.as_ref().unwrap().1);
     let nt = tm.len();
     if tm.par_iter().any(|&m| m as usize >= mats.len()) {
         return Err("素材の番号が正しくありません".into());
     }
     let strokes: Vec<Stroke> =
-        geo.strokes.iter().map(|p| Stroke { p: p.iter().map(|&p| move_(p)).collect(), w: 0.30 * line, blue: false, water: false }).collect();
+        lines.iter().map(|p| Stroke { p: p.iter().map(|&p| move_(p)).collect(), w: 0.30 * line, blue: false, water: false }).collect();
 
     // 線は 0.2 mm ほどなので、小さな絵では細かく彫ってから縮める
     let fine = 7.0 / (rw as f32 / paper);
@@ -319,28 +406,37 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let up = v3(up_x, up_y, up_z);
     let hmm = h as f32 / ppm;
     let hz = if persp && up.z.abs() > 1e-3 { (cam.cy + cam.fy * up.y / up.z) / ppm } else { hmm };
+    // 地平線が絵の上へすっかり外れるほど、見下ろしているか
+    let down = persp && up.z > 0.0 && hz < -0.05 * hmm || !persp && up.y > 0.2;
     let hz = if hz.is_finite() { hz.clamp(hmm * 0.3, hmm) } else { hmm };
 
     let mut v = View { w, h, ppm, horizon: hz, label: vec![0; w * h], inv: vec![0.0; w * h], cam };
     let mut mat = vec![u32::MAX; w * h];
     let mut obj = vec![u32::MAX; w * h];
     let mut lit = vec![0.0f32; w * h];
+    // 写っている三角形
+    let mut face = vec![u32::MAX; w * h];
+    // 面がどれだけ上を向いているか
+    let mut rise = vec![0.0f32; w * h];
     let push = &push_back(pos, tm, &geo.to, &mats);
     // 先に、写る三角形だけを画面の上に投影しておく
     struct Flat {
         t: u32,
         q: [(f32, f32, f32); 3],
         /// 角ごとの光の当たり方と、奥行きの逆数（平行投影では 1）
-        n: [f32; 3],
+        n: [(f32, f32); 3],
         z: [f32; 3],
     }
     let flats: Vec<Flat> = (0..nt)
         .into_par_iter()
         .flat_map_iter(|t| {
             let q: [V3; 3] = std::array::from_fn(|k| move_(pt(pos, t * 9 + k * 3)));
-            let n: [f32; 3] = std::array::from_fn(|k| turn(pt(nor, t * 9 + k * 3)).dot(light));
+            let n: [(f32, f32); 3] = std::array::from_fn(|k| {
+                let n = turn(pt(nor, t * 9 + k * 3));
+                (n.dot(light), n.dot(up))
+            });
             // カメラの手前で切る。残りは 3 角形か 4 角形
-            let (mut poly, mut c) = ([(V3::default(), 0.0f32); 4], 0);
+            let (mut poly, mut c) = ([(V3::default(), (0.0f32, 0.0f32)); 4], 0);
             for k in 0..3 {
                 let (a, b, na, nb) = (q[k], q[(k + 1) % 3], n[k], n[(k + 1) % 3]);
                 if a.y >= cam.near {
@@ -351,7 +447,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
                     let u = (cam.near - a.y) / (b.y - a.y);
                     let mut p = a + (b - a) * u;
                     p.y = cam.near;
-                    poly[c] = (p, lerp(na, nb, u));
+                    poly[c] = (p, (lerp(na.0, nb.0, u), lerp(na.1, nb.1, u)));
                     c += 1;
                 }
             }
@@ -378,17 +474,20 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         .par_chunks_mut(w * band)
         .zip(v.inv.par_chunks_mut(w * band))
         .zip(mat.par_chunks_mut(w * band).zip(lit.par_chunks_mut(w * band)))
-        .zip(obj.par_chunks_mut(w * band))
+        .zip(obj.par_chunks_mut(w * band).zip(rise.par_chunks_mut(w * band).zip(face.par_chunks_mut(w * band))))
         .enumerate()
-        .for_each(|(b, (((label, inv), (mat, lit)), obj))| {
+        .for_each(|(b, (((label, inv), (mat, lit)), (obj, (rise, face))))| {
             for f in &flats {
                 crate::view::fill(f.q, w, b * band, inv, |i, w| {
                     label[i] = part[f.t as usize];
                     mat[i] = tm[f.t as usize];
                     obj[i] = geo.to[f.t as usize];
+                    face[i] = f.t;
                     // 透視では、重みに奥行きの逆数を掛ける
                     let z: [f32; 3] = std::array::from_fn(|j| w[j] * f.z[j]);
-                    lit[i] = (z[0] * f.n[0] + z[1] * f.n[1] + z[2] * f.n[2]) / (z[0] + z[1] + z[2]);
+                    let mix = |g: &dyn Fn((f32, f32)) -> f32| (z[0] * g(f.n[0]) + z[1] * g(f.n[1]) + z[2] * g(f.n[2])) / (z[0] + z[1] + z[2]);
+                    lit[i] = mix(&|n| n.0);
+                    rise[i] = mix(&|n| n.1);
                 });
             }
         });
@@ -417,17 +516,39 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     }
 
     let table = combos(&inks, &order);
-    let set: Vec<[u32; 2]> = mats
-        .iter()
-        .map(|m| {
-            let a = m.plates.unwrap_or_else(|| nearest(m.rgb, &table, 0));
-            // 陰は、明るい所の版に別の版を重ねたもの
-            let dark = m.rgb.map(|c| c * 0.45);
-            [a, if m.shade { nearest(if m.plates.is_some() { table[a as usize].map(|c| c * 0.45) } else { dark }, &table, a) } else { a }]
+    // 素材ごとの広さと、となり合う長さ
+    let mut area = vec![0.0f32; mats.len()];
+    let mut border: HashMap<(u32, u32), f32> = HashMap::new();
+    for i in 0..w * h {
+        let a = mat[i];
+        if a == u32::MAX {
+            continue;
+        }
+        area[a as usize] += 1.0 / (ppm * ppm);
+        for j in [(i % w + 1 < w).then_some(i + 1), (i + w < w * h).then_some(i + w)].into_iter().flatten() {
+            let b = mat[j];
+            if b != a && b != u32::MAX {
+                *border.entry((a.min(b), a.max(b))).or_default() += 1.0 / ppm;
+            }
+        }
+    }
+    let iros: Vec<Iro> = mats.iter().zip(&area).map(|(m, &area)| Iro { rgb: m.rgb, area, fixed: m.plates }).collect();
+    let mut set: Vec<[u32; 2]> = assign(&iros, &border, &table, iro)
+        .into_iter()
+        .zip(&mats)
+        .map(|((c, a), m)| {
+            // 陰は、明るい所の版に別の版を重ねたもの。Oklab では、線形で 0.45 倍が 0.766 倍になる
+            let base = if m.plates.is_some() { lab(table[a as usize]) } else { c };
+            [a, if m.shade { nearest(base.map(|v| v * 0.45f32.cbrt()), &table, a) } else { a }]
         })
         .collect();
     let bin: Vec<f32> = lit.iter().map(|&l| (l < 0.05) as u8 as f32).collect();
-    let dark = blur(&bin, w, h, 0.35 * ppm).iter().map(|&b| b > 0.5).collect();
+    let dark: Vec<bool> = blur(&bin, w, h, 0.35 * ppm).iter().map(|&b| b > 0.5).collect();
+    let mut shade = vec![];
+    if kage > 0 {
+        let tri = |t: usize| std::array::from_fn(|k| move_(pt(pos, t * 9 + k * 3)));
+        shade = shadow(&v, &mats, &mat, &lit, light, kage == 1, nt, tri);
+    }
     let mut span = vec![(f32::MAX, f32::MIN); mats.len()];
     let mut ds = vec![];
     for i in 0..w * h {
@@ -444,8 +565,105 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     // 透視では手前寄りの物の距離、平行投影では写っている幅
     let near = if persp { ds.get(ds.len() / 5).copied().unwrap_or(1.0) } else { w as f32 / cam.fx };
 
-    let plan = BlenderPlan { v: &v, mat, dark, bar: &bar, mats: &mats, set, span, sky, line, power, near };
+    // 自動のぼかし: 上を向いた広い面は地面、遠くの広い物は山とみなす。紙の白で残した地面は、青くなるのでぼかさない
+    let mut sum = vec![(0.0f32, 0.0f32); mats.len()];
+    for i in 0..w * h {
+        if mat[i] != u32::MAX {
+            let s = &mut sum[mat[i] as usize];
+            *s = (s.0 + rise[i], s.1 + v.dist(i));
+        }
+    }
+    let all = hmm * w as f32 / ppm;
+    let mut auto: Vec<Boka> = (0..mats.len())
+        .map(|m| {
+            let n = (area[m] * ppm * ppm).max(1.0);
+            let (rise, dist) = (sum[m].0 / n, sum[m].1 / n);
+            if mats[m].bokashi != 3 || boka <= 0.0 || area[m] < 0.015 * all {
+                Boka::Off
+            } else if persp && dist > near * 4.0 && (rise < 0.8 || rise < 0.97 && span[m].0 < hz - 0.03 * hmm) {
+                Boka::Far
+            } else if rise > 0.6 && span[m].1 > hmm * 0.75 && set[m][0] != 0 {
+                Boka::Ground
+            } else {
+                Boka::Off
+            }
+        })
+        .collect();
+    let ground = (0..mats.len()).filter(|&m| auto[m] == Boka::Ground).map(|m| span[m].0).fold(hmm, f32::min);
+
+    let mut kasumi = (u32::MAX - 1, vec![]);
+    if dan >= 1.0 {
+        // 物ごとの距離と、絵の中の下端
+        let mut of: HashMap<u32, Vec<(f32, f32)>> = HashMap::new();
+        for y in (0..h).step_by(3) {
+            for i in (y * w..y * w + w).step_by(3) {
+                if mat[i] != u32::MAX && face[i] != u32::MAX {
+                    of.entry(geo.to[face[i] as usize]).or_default().push((v.dist(i), y as f32 / ppm));
+                }
+            }
+        }
+        let close = of.values().flatten().map(|p| p.0).fold(f32::MAX, f32::min);
+        // 平行投影では、奥行きに比べる元がないので、写っている幅を足して比べる
+        let key = |d: f32| if persp { d.max(1e-6).ln() } else { (d - close + near).max(1e-6).ln() };
+        let mut whole: HashMap<u32, f32> = HashMap::new();
+        let mut mono = vec![];
+        for (o, mut p) in of {
+            p.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let at = |t: f32| key(p[((p.len() - 1) as f32 * t) as usize].0);
+            // 手前から奥まで続く地面は、画素ごとに前後を決める。ほかの物は途中で切らない。
+            // 裾の広い山も奥行きは長いが、手前の端がもう遠いので、ひとまとまりとみなす
+            let long = at(0.95) - at(0.05) > 0.6;
+            if long && !(persp && at(0.05) > key(near) + 0.9) {
+                continue;
+            }
+            let far = at(if long { 0.05 } else { 0.5 });
+            whole.insert(o, far);
+            let area = p.len() as f32 * 9.0 / (w * h) as f32;
+            if area > 0.0015 {
+                p.sort_by(|a, b| a.1.total_cmp(&b.1));
+                mono.push(crate::kasumi::Mono { far, foot: p[(p.len() - 1) * 19 / 20].1, area });
+            }
+        }
+        let tall = hmm * 0.13 * futosa;
+        let oku = (oku > 0.0).then(|| key(oku));
+        let obi = crate::kasumi::place(&mut mono, dan as usize, oku, down, tall, hz, hmm, tane as i32 % 2 != 0);
+        let far: Vec<f32> = (0..w * h)
+            .into_par_iter()
+            .map(|i| if face[i] == u32::MAX || mat[i] == u32::MAX { f32::MAX } else { whole.get(&geo.to[face[i] as usize]).copied().unwrap_or_else(|| key(v.dist(i))) })
+            .collect();
+        // 霞は、紙の地を残すだけの、線のない面
+        let no = mats.len() as u32;
+        mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0 });
+        set.push([0, 0]);
+        span.push((0.0, hmm));
+        auto.push(Boka::Off);
+        kasumi = (no, vec![false; w * h]);
+        for (k, o) in obi.iter().enumerate() {
+            let s = crate::kasumi::shape(o, tane as i32 * 7 + k as i32, w, h, ppm, tall);
+            let d = if o.far == f32::MIN { close * 0.5 } else if persp { o.far.exp() } else { o.far.exp() - near + close };
+            let inv = if persp { 1.0 / d } else { v.cam.far - d };
+            for i in 0..w * h {
+                if s[i] && far[i] <= o.far {
+                    kasumi.1[i] = true;
+                } else if s[i] {
+                    (mat[i], v.label[i], v.inv[i], bar[i], face[i]) = (no, u32::MAX, v.inv[i].max(inv), false, u32::MAX);
+                }
+            }
+        }
+    }
+
+    let plan = BlenderPlan { v: &v, mat, dark, shadow: shade, bar: &bar, mats: &mats, set, span, auto, boka, ground, sky, line, power, near, kasumi };
     let mut blocks = carve(&plan, &strokes, &v, flags & 1 != 0, power);
+    if sen > 0.0 {
+        let of = |t: usize| -> [V3; 3] { std::array::from_fn(|k| move_(pt(pos, t * 9 + k * 3))) };
+        let norm = |t: usize| -> [V3; 3] { std::array::from_fn(|k| turn(pt(nor, t * 9 + k * 3))) };
+        let flow = flow(&plan, &face, &obj, tm, &geo.to, of, norm, light, up);
+        if !flow.is_empty() {
+            for (p, wd) in crate::horisen::lines(&flow, w, h, ppm, 2.3 / sen, 0.24 * line) {
+                engrave(&mut blocks[KEY].cut, w, h, &p, &wd);
+            }
+        }
+    }
     if bar.iter().any(|&b| b) {
         let m: Vec<f32> = bar.iter().map(|&b| b as u8 as f32).collect();
         // 角を刃の分だけ丸める
@@ -483,6 +701,150 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         })
         .collect();
     std::fs::write(output, px).map_err(|e| format!("{output}: {e}"))
+}
+
+/// 彫り線の流れ。彫る物がなければ空
+#[allow(clippy::too_many_arguments)]
+fn flow(
+    plan: &BlenderPlan,
+    face: &[u32],
+    obj: &[u32],
+    tm: &[u32],
+    to: &[u32],
+    tri: impl Fn(usize) -> [V3; 3] + Sync,
+    nor: impl Fn(usize) -> [V3; 3] + Sync,
+    light: V3,
+    up: V3,
+) -> Vec<Option<crate::horisen::Nagare>> {
+    let (v, w, h) = (plan.v, plan.v.w, plan.v.h);
+    let kind: Vec<u32> = (0..plan.mats.len())
+        .map(|m| match plan.mats[m].horisen {
+            3 if plan.auto[m] == Boka::Far => 1,
+            3 => 0,
+            k => k,
+        })
+        .collect();
+    if kind.iter().all(|&k| k == 0) {
+        return vec![];
+    }
+    // 自動では、木の葉のような細かい面の集まりには彫らない
+    let mut wide: HashMap<u32, u32> = HashMap::new();
+    let mut seen: HashMap<u32, V3> = HashMap::new();
+    for i in 0..w * h {
+        if plan.mat[i] != u32::MAX && kind[plan.mat[i] as usize] != 0 {
+            *wide.entry(v.label[i]).or_default() += 1;
+            seen.entry(obj[i]).or_default();
+        }
+    }
+    // 物の軸。同じ物の三角形は続けて並んでいる
+    let mut a = 0;
+    while a < to.len() {
+        let b = a + to[a..].iter().take_while(|&&t| t == to[a]).count();
+        if let Some(x) = seen.get_mut(&to[a]) {
+            // 大きな物は、とびとびに見る
+            let skip = ((b - a) / 20000).max(1);
+            let p: Vec<V3> = (a..b).step_by(skip).flat_map(&tri).collect();
+            *x = crate::horisen::axis(p.iter().copied(), up);
+        }
+        a = b;
+    }
+    let min = (60.0 * v.ppm * v.ppm) as u32;
+    (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let m = plan.mat[i];
+            if m == u32::MAX || kind[m as usize] == 0 || plan.bar[i] || face[i] == u32::MAX {
+                return None;
+            }
+            let t = face[i] as usize;
+            // 小さな面をまとめた所は、写っている三角形と素材が合わない
+            if tm[t] != m || to[t] != obj[i] || plan.mats[m as usize].horisen == 3 && wide[&v.label[i]] < min {
+                return None;
+            }
+            let (p, q, n) = (crate::kage::point(v, i), tri(t), nor(t));
+            // 三角形の中の位置から、なめらかな面の向きを求める
+            let (e, f, g) = (q[1] - q[0], q[2] - q[0], p - q[0]);
+            let (ee, ef, ff, ge, gf) = (e.dot(e), e.dot(f), f.dot(f), g.dot(e), g.dot(f));
+            let det = ee * ff - ef * ef;
+            if !(det.abs() > 0.0) {
+                return None;
+            }
+            let (b, c) = (((ff * ge - ef * gf) / det).clamp(0.0, 1.0), ((ee * gf - ef * ge) / det).clamp(0.0, 1.0));
+            let n = (n[0] * (1.0 - b - c) + n[1] * b + n[2] * c).unit();
+            let a = *seen.get(&obj[i])?;
+            // 向きは面そのものから。なめらか表示の法線は、端の丸みに引かれて線が広がる
+            let flat = e.cross(f).unit();
+            let along = a - flat * flat.dot(a);
+            // 軸の先を向いた面では、向きが決まらない
+            if along.len() < 0.12 {
+                return None;
+            }
+            let d = if kind[m as usize] == 2 { flat.cross(a) } else { along }.unit();
+            // 紙の上の向き
+            let cam = &v.cam;
+            let s = if cam.persp {
+                (cam.fx * (d.x * p.y - p.x * d.y), -cam.fy * (d.z * p.y - (p.z - cam.eye) * d.y))
+            } else {
+                (cam.fx * d.x, -cam.fy * d.z)
+            };
+            let l = s.0.hypot(s.1);
+            if !(l > 0.0) {
+                return None;
+            }
+            let eye = if cam.persp { v3(p.x, p.y, p.z - cam.eye).unit() } else { v3(0.0, 1.0, 0.0) };
+            let shade = plan.dark[i] || plan.shadow.get(i).is_some_and(|&s| s);
+            let y = (i / w) as f32 / v.ppm;
+            let haze = if plan.auto[m as usize] == Boka::Far { 1.0 - 0.9 * plan.boka * plan.haze(m, y) } else { 1.0 };
+            Some(crate::horisen::Nagare {
+                d: (s.0 / l, s.1 / l),
+                part: v.label[i],
+                light: if shade { 0.0 } else { n.dot(light).clamp(0.0, 1.0) },
+                face: n.dot(eye).abs(),
+                w: haze,
+            })
+        })
+        .collect()
+}
+
+/// 落ちる影と陰を合わせた形。影を彫らないときは空
+#[allow(clippy::too_many_arguments)]
+fn shadow(v: &View, mats: &[Material], mat: &[u32], lit: &[f32], light: V3, auto: bool, nt: usize, tri: impl Fn(usize) -> [V3; 3] + Sync) -> Vec<bool> {
+    let (w, h, ppm) = (v.w, v.h, v.ppm);
+    // 影の縁は丸めて彫るので、0.3 mm おきに調べれば足りる
+    let step = ((0.3 * ppm) as usize).max(1);
+    let (gw, gh) = (w.div_ceil(step), h.div_ceil(step));
+    let at = |g: usize| (g / gw * step + step / 2).min(h - 1) * w + (g % gw * step + step / 2).min(w - 1);
+    let want: Vec<u32> = (0..gw * gh).filter(|&g| mat[at(g)] != u32::MAX && lit[at(g)] >= 0.05).map(|g| g as u32).collect();
+    let pts: Vec<crate::kage::Point> = want
+        .par_iter()
+        .map(|&g| {
+            let i = at(g as usize);
+            let dist = v.dist(i);
+            let px = if v.cam.persp { dist / v.cam.fx } else { 1.0 / v.cam.fx };
+            // 透ける紙は少し奥にあるとみなして塗ったので、その分も見込む
+            let thin = if mats[mat[i] as usize].sukeru != 0 { 0.05 } else { 0.0 };
+            crate::kage::Point { p: crate::kage::point(v, i), gap: px * 3.0 / lit[i].max(0.15) + dist * 1e-4 + thin, dist }
+        })
+        .collect();
+    let hit = crate::kage::cast(&pts, light, nt, tri);
+    let n = hit.iter().filter(|&&h| h).count();
+    // 屋内など、光がほとんど届かない絵では、影だけで真っ暗になるのでやめる
+    if n == 0 || auto && n * 10 > gw * gh * 6 {
+        return vec![];
+    }
+    let mut on: Vec<bool> = (0..gw * gh).map(|g| mat[at(g)] != u32::MAX && lit[at(g)] < 0.05).collect();
+    for (&g, &h) in want.iter().zip(&hit) {
+        on[g as usize] |= h;
+    }
+    // 木もれ日のような細かい点は、彫れる大きさにまとめる
+    let mm = ppm / step as f32;
+    let soft = blur(&on.iter().map(|&b| b as u8 as f32).collect::<Vec<_>>(), gw, gh, 0.5 * mm);
+    let mut on: Vec<bool> = soft.iter().map(|&b| b > 0.5).collect();
+    crate::kage::clean(&mut on, gw, gh, (8.0 * mm * mm) as usize);
+    // もとの細かさに戻すときに、升目の角を丸める
+    let big: Vec<f32> = (0..w * h).into_par_iter().map(|i| on[(i / w / step) * gw + i % w / step] as u8 as f32).collect();
+    let big = blur(&big, w, h, 0.35 * ppm);
+    big.par_iter().map(|&b| b > 0.5).collect()
 }
 
 /// 透ける素材の三角形を、前後を比べるときにどれだけ奥へ下げるか（場面の長さ）
@@ -581,11 +943,11 @@ mod tests {
         let inks = [sumi(), ai(0.62), beni(0.95), oudo(0.85), ai(2.1)];
         let t = combos(&inks, &[KEY, KI, USU, BENI, KOI]);
         // 白い物は紙のまま、版で出せる色はその版に
-        assert_eq!(nearest([1.0, 1.0, 1.0], &t, 0), 0);
+        assert_eq!(nearest(lab([1.0, 1.0, 1.0]), &t, 0), 0);
         for m in [1u32, 2, 4, 8, 5] {
-            assert_eq!(nearest(t[m as usize], &t, 0), m);
+            assert_eq!(nearest(lab(t[m as usize]), &t, 0), m);
         }
-        assert_eq!(nearest([0.0; 3], &t, 4) & 4, 4);
+        assert_eq!(nearest(lab([0.0; 3]), &t, 4) & 4, 4);
     }
 
     #[test]
