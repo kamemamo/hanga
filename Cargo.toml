@@ -2,6 +2,7 @@
 name = "hanga"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 description = "3D の場面を版に彫り、和紙に摺るレンダラー（試作）"
 
 [dependencies]
