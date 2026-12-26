@@ -133,6 +133,9 @@ class HangaScene(bpy.types.PropertyGroup):
     fiber: FloatProperty(name="紙の目", default=1.0, min=0.0, max=2.0)
     zure: FloatProperty(name="版ずれ", default=1.0, min=0.0, max=10.0)
     plates_dir: StringProperty(name="版を書き出す先", description="空でなければ、版 5 枚と、摺り重ねる途中の絵を PNG で書く", subtype="DIR_PATH")
+    hanshita_dir: StringProperty(name="書き出す先", description="版下（SVG）と、摺りの手順（tejun.html）を書くフォルダ。空なら、.blend の隣の hanshita に書く", subtype="DIR_PATH")
+    hanshita_hoso: FloatProperty(name="彫れる細さ (mm)", description="これより細い線は太らせ、これより狭い隙間は埋める。手で彫るなら 0.5、レーザーなら 0.2 くらいから。0 なら直さない", default=0.3, min=0.0, max=1.0)
+    hanshita_kagami: BoolProperty(name="鏡映しにする", description="板に描く向き（左右が逆）で書く。紙に刷って板へ裏返しに貼るなら切る", default=True)
 
 
 class HangaMaterial(bpy.types.PropertyGroup):
@@ -537,8 +540,11 @@ class HangaRenderEngine(bpy.types.RenderEngine):
                 self.update_stats("", "見る: 場面を書き出しています")
                 export(depsgraph, w, h, src)
                 ready_bin()
+                hs = scene.hanga
                 cmd = [BIN, "render", src, dst]
-                if scene.hanga.plates_dir:
+                if HANGA_OT_hanshita.target:
+                    cmd = [BIN, "horu", src, dst, HANGA_OT_hanshita.target, str(hs.hanshita_hoso), str(int(hs.hanshita_kagami))]
+                elif hs.plates_dir:
                     cmd.append(bpy.path.abspath(scene.hanga.plates_dir))
                 self.update_stats("", "彫って、摺っています")
                 p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -836,6 +842,37 @@ class HANGA_OT_color(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class HANGA_OT_hanshita(bpy.types.Operator):
+    bl_idname = "hanga.hanshita"
+    bl_label = "版下を書き出す"
+    bl_description = "今のコマを彫り、実寸の版下（SVG）と摺りの手順を書き出す。F12 の画面には、その版で摺った試し摺りが出る"
+
+    # 書き出している間だけ、書く先が入る。描画エンジンが見る
+    target = ""
+
+    def execute(self, context):
+        path = context.scene.hanga.hanshita_dir or "//hanshita/"
+        if path.startswith("//") and not bpy.data.filepath:
+            self.report({"ERROR"}, "先に .blend を保存するか、「書き出す先」を選んでください")
+            return {"CANCELLED"}
+        path = os.path.abspath(bpy.path.abspath(path))
+        guide = os.path.join(path, "tejun.html")
+        before = os.stat(guide).st_mtime_ns if os.path.exists(guide) else 0
+        HANGA_OT_hanshita.target = path
+        try:
+            bpy.ops.render.render(scene=context.scene.name)
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        finally:
+            HANGA_OT_hanshita.target = ""
+        if not os.path.exists(guide) or os.stat(guide).st_mtime_ns == before:
+            self.report({"ERROR"}, "版下を書き出せませんでした")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"版下を書き出しました: {path}")
+        return {"FINISHED"}
+
+
 class Panel:
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
@@ -897,6 +934,20 @@ class HANGA_PT_kami(Panel, bpy.types.Panel):
             c.prop(h, p)
 
 
+class HANGA_PT_hanshita(Panel, bpy.types.Panel):
+    bl_label = "版下（板に彫る）"
+    bl_context = "render"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        c, h = self.layout, context.scene.hanga
+        c.use_property_split = True
+        c.prop(h, "hanshita_dir", placeholder=".blend の隣の hanshita")
+        c.prop(h, "hanshita_hoso")
+        c.prop(h, "hanshita_kagami")
+        c.operator("hanga.hanshita", icon="EXPORT")
+
+
 class HANGA_PT_material(Panel, bpy.types.Panel):
     bl_label = "版（Hanga）"
     bl_context = "material"
@@ -943,7 +994,7 @@ class HANGA_PT_object(Panel, bpy.types.Panel):
             c.prop(h, "fukinuki_takasa")
 
 
-CLASSES = (HangaScene, HangaMaterial, HangaObject, HangaRenderEngine, HANGA_OT_color, HANGA_PT_suri, HANGA_PT_hori, HANGA_PT_kami, HANGA_PT_material, HANGA_PT_object)
+CLASSES = (HangaScene, HangaMaterial, HangaObject, HangaRenderEngine, HANGA_OT_color, HANGA_OT_hanshita, HANGA_PT_suri, HANGA_PT_hori, HANGA_PT_kami, HANGA_PT_hanshita, HANGA_PT_material, HANGA_PT_object)
 # Blender の標準のパネルのうち、このエンジンでも意味のあるもの
 SHARED = (
     "RENDER_PT_format", "RENDER_PT_frame_range", "RENDER_PT_output", "RENDER_PT_color_management",
