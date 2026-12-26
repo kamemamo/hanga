@@ -1,0 +1,819 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Hanga: 場面を主版 1 枚と色版 4 枚に彫り、和紙に摺り重ねる Blender のレンダーエンジン。"""
+
+import atexit
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+
+import bpy
+import gpu
+import numpy as np
+from bpy.props import BoolProperty, BoolVectorProperty, EnumProperty, FloatProperty, PointerProperty, StringProperty
+from gpu_extras.presets import draw_texture_2d
+
+BIN = os.path.join(os.path.dirname(__file__), "bin", "hanga")
+
+# 江戸の絵具。並びは src/ink.rs の pigment と同じ
+INKS = [
+    ("SUMI", "墨", "主版の線に使う黒"),
+    ("USUZUMI", "薄墨", "水で薄めた墨。夜や影に"),
+    ("BERO", "ベロ藍", "プルシアンブルー。澄んだ濃い青。江戸の後期から"),
+    ("AI", "本藍", "蓼藍の藍。灰みのある落ち着いた青"),
+    ("TSUYUKUSA", "露草", "露草の花の青。紫がかった明るい青で、褪せやすい"),
+    ("BENI", "紅", "紅花の赤。透けた桃色から赤。褪せやすい"),
+    ("SUOU", "蘇芳", "蘇芳の木の赤。紫みがある"),
+    ("TAN", "丹", "鉛丹の橙。下を隠す"),
+    ("SHU", "朱", "辰砂の赤。下を隠す。版画では珍しい"),
+    ("BENGARA", "紅殻", "酸化鉄の赤茶。下を隠す"),
+    ("SEKIO", "石黄", "硫化砒素のさえた黄。下を隠す。藍と重ねて緑に"),
+    ("UKON", "鬱金", "鬱金の根の透けた黄"),
+    ("TOUOU", "藤黄", "赤みのある透けた黄"),
+    ("OUDO", "黄土", "土の黄"),
+    ("GOFUN", "胡粉", "貝殻の白。下を隠す"),
+]
+INK_NO = {k[0]: i for i, k in enumerate(INKS)}
+# 版の番号ごとの (絵具, 濃さ)。0 が主版
+RECIPES = {
+    "YUU": [("SUMI", 1.0), ("BERO", 0.62), ("BENI", 0.95), ("OUDO", 0.85), ("BERO", 2.1)],
+    "MEIWA": [("SUMI", 0.8), ("TSUYUKUSA", 0.8), ("BENI", 0.7), ("UKON", 0.8), ("AI", 1.4)],
+    "TENPO": [("SUMI", 1.0), ("BERO", 0.6), ("BENI", 1.2), ("SEKIO", 0.8), ("BERO", 2.4)],
+    "TSUCHI": [("SUMI", 1.0), ("AI", 0.7), ("BENGARA", 0.8), ("OUDO", 0.9), ("AI", 2.2)],
+    "TAN": [("SUMI", 1.0), ("AI", 0.6), ("TAN", 0.8), ("UKON", 0.9), ("USUZUMI", 1.3)],
+    "AIZURI": [("BERO", 4.5), ("BERO", 0.55), ("BERO", 0.22), ("BERO", 0.28), ("BERO", 2.1)],
+    "YORU": [("SUMI", 1.0), ("BERO", 1.5), ("USUZUMI", 1.5), ("OUDO", 0.7), ("BERO", 3.4)],
+}
+SKY_NO = {"PAPER": 0, "YUU": 1, "HIRU": 2, "YORU": 3}
+BOKASHI_NO = {"NONE": 0, "TOP": 1, "BOTTOM": 2}
+
+
+def apply_recipe(self, _context):
+    for i, (ink, amount) in enumerate(RECIPES.get(self.recipe, [])):
+        setattr(self, f"ink{i}", ink)
+        setattr(self, f"amount{i}", amount)
+
+
+FORCE = "ばれんで摺る力。弱いと紙の山と木目だけに付いてかすれ、強いとむらなく濃く、ばれんの筋が残る"
+
+
+class HangaScene(bpy.types.PropertyGroup):
+    recipe: EnumProperty(
+        name="摺り",
+        description="版ごとの絵具の組み合わせ。選ぶと、下の絵具と濃さが入れ替わる",
+        items=[
+            ("YUU", "夕", "ベロ藍・紅・黄土"),
+            ("MEIWA", "明和ごのみ", "露草・紅・鬱金・本藍。やわらかい初期の錦絵ふう"),
+            ("TENPO", "天保ごのみ", "ベロ藍・紅・石黄。澄んだ風景版画ふう"),
+            ("TSUCHI", "土の色", "本藍・紅殻・黄土。渋い色"),
+            ("TAN", "丹", "丹・鬱金・本藍・薄墨"),
+            ("AIZURI", "藍摺り", "すべての版を藍の濃淡で摺る"),
+            ("YORU", "夜", "濃い藍と薄墨"),
+        ],
+        default="YUU",
+        update=apply_recipe,
+    )
+    ink0: EnumProperty(name="主版", items=INKS, default="SUMI")
+    ink1: EnumProperty(name="色版 1", items=INKS, default="BERO")
+    ink2: EnumProperty(name="色版 2", items=INKS, default="BENI")
+    ink3: EnumProperty(name="色版 3", items=INKS, default="OUDO")
+    ink4: EnumProperty(name="色版 4", items=INKS, default="BERO")
+    amount0: FloatProperty(name="濃さ", default=1.0, min=0.05, soft_max=5.0, max=20.0)
+    amount1: FloatProperty(name="濃さ", default=0.62, min=0.05, soft_max=5.0, max=20.0)
+    amount2: FloatProperty(name="濃さ", default=0.95, min=0.05, soft_max=5.0, max=20.0)
+    amount3: FloatProperty(name="濃さ", default=0.85, min=0.05, soft_max=5.0, max=20.0)
+    amount4: FloatProperty(name="濃さ", default=2.1, min=0.05, soft_max=5.0, max=20.0)
+    force0: FloatProperty(name="力", description=FORCE, default=1.0, min=0.05, max=2.0)
+    force1: FloatProperty(name="力", description=FORCE, default=1.0, min=0.05, max=2.0)
+    force2: FloatProperty(name="力", description=FORCE, default=1.0, min=0.05, max=2.0)
+    force3: FloatProperty(name="力", description=FORCE, default=1.0, min=0.05, max=2.0)
+    force4: FloatProperty(name="力", description=FORCE, default=1.0, min=0.05, max=2.0)
+    mura: FloatProperty(name="力の強弱", description="1 枚の版の中で、摺る力がゆっくり変わる大きさ", default=0.3, min=0.0, max=1.0)
+    sky: EnumProperty(
+        name="空",
+        items=[
+            ("PAPER", "紙のまま", "空には何も摺らない"),
+            ("YUU", "夕", "上は一文字ぼかし、地平線に紅のぼかし"),
+            ("HIRU", "昼", "上は一文字ぼかし、下へ薄れる藍"),
+            ("YORU", "夜", "藍を 2 度摺りする"),
+        ],
+        default="YUU",
+    )
+    paper: FloatProperty(name="紙の横幅 (mm)", description="線の太さや木目の細かさは、この幅の紙での実寸で決まる", default=390.0, min=60.0, max=2000.0)
+    margin: FloatProperty(name="余白 (mm)", default=13.0, min=0.0, max=100.0)
+    line: FloatProperty(name="線の太さ", default=1.0, min=0.2, max=4.0)
+    crease: FloatProperty(name="折れ目の角度", description="これより鋭く折れた所に線を彫る", default=0.7, min=0.05, max=3.14, subtype="ANGLE")
+    grain: FloatProperty(name="木目", default=1.0, min=0.0, max=2.0)
+    baren: FloatProperty(name="ばれん", default=1.0, min=0.0, max=2.0)
+    fiber: FloatProperty(name="紙の目", default=1.0, min=0.0, max=2.0)
+    zure: FloatProperty(name="版ずれ", default=1.0, min=0.0, max=10.0)
+    plates_dir: StringProperty(name="版を書き出す先", description="空でなければ、版 5 枚と、摺り重ねる途中の絵を PNG で書く", subtype="DIR_PATH")
+
+
+class HangaMaterial(bpy.types.PropertyGroup):
+    auto: BoolProperty(name="色から版を選ぶ", description="素材の色にいちばん近く摺れる版の組み合わせを選ぶ", default=True)
+    plates: BoolVectorProperty(name="彫る版", size=4)
+    line: BoolProperty(name="輪郭を彫る", default=True)
+    shade: BoolProperty(name="陰の版を重ねる", description="サンの光と反対を向いた所に、もう 1 版重ねる", default=True)
+    bokashi: EnumProperty(
+        name="ぼかし",
+        items=[("NONE", "なし", ""), ("TOP", "上が濃い", ""), ("BOTTOM", "下が濃い", "")],
+        default="NONE",
+    )
+
+
+def mean(colors):
+    colors = [c for c in colors if c is not None]
+    return tuple(sum(v) / len(colors) for v in zip(*colors)) if colors else None
+
+
+def image_mean(image):
+    """画像の平均の色（線形）。大きな画像は、とびとびに見る"""
+    n = len(image.pixels)
+    if n == 0 or image.channels < 3:
+        return None
+    px = np.empty(n, np.float32)
+    image.pixels.foreach_get(px)
+    px = px.reshape(-1, image.channels)
+    px = px[:: max(1, len(px) // 65536)]
+    c = px[:, :3]
+    if image.colorspace_settings.name == "sRGB":
+        c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    if image.channels == 4 and px[:, 3].max() > 0:
+        return tuple(np.average(c, axis=0, weights=px[:, 3]).tolist())
+    return tuple(c.mean(axis=0).tolist())
+
+
+def socket_color(sock, depth=0):
+    """つながったノードをさかのぼって、おおよその代表の色を求める。分からなければ None"""
+    if not sock.is_linked:
+        return tuple(sock.default_value)[:3] if sock.type == "RGBA" else None
+    n = sock.links[0].from_node
+    if depth > 12:
+        return None
+    if n.type == "TEX_IMAGE":
+        return image_mean(n.image) if n.image else None
+    if n.type == "VALTORGB":
+        return mean([tuple(e.color)[:3] for e in n.color_ramp.elements])
+    if n.type == "RGB":
+        return tuple(n.outputs[0].default_value)[:3]
+    if n.type == "GROUP" and n.node_tree:
+        out = next((g for g in n.node_tree.nodes if g.type == "GROUP_OUTPUT"), None)
+        s = next((i for i in out.inputs if i.identifier == sock.links[0].from_socket.identifier), None) if out else None
+        c = socket_color(s, depth + 1) if s else None
+        if c is not None:
+            return c
+    # 混ぜるノードなどは、入ってくる色の平均で代える
+    return mean([socket_color(i, depth + 1) for i in n.inputs if i.type == "RGBA" and i.enabled])
+
+
+def base_color(mat):
+    """素材の色。ノードから求められなければ、ビューポート表示の色を使う"""
+    if mat.node_tree:
+        for n in mat.node_tree.nodes:
+            name = {"BSDF_PRINCIPLED": "Base Color", "BSDF_DIFFUSE": "Color", "EMISSION": "Color"}.get(n.type)
+            c = socket_color(n.inputs[name]) if name else None
+            if c is not None:
+                return c
+    return tuple(mat.diffuse_color)[:3]
+
+
+# カメラの座標（右・上・手前）を、右・奥・上に並べ替える
+SWAP = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], np.float64)
+
+
+def material_bytes(m):
+    """素材 1 つ分。m は評価後の素材か None"""
+    if m is None:
+        return struct.pack("<3f5I", 0.8, 0.8, 0.8, 1, 0, 1, 1, 0)
+    return struct.pack("<3f", *base_color(m)) + plate_bytes(m.original)
+
+
+def plate_bytes(m):
+    h = m.hanga
+    mask = sum(1 << i for i, on in enumerate(h.plates) if on)
+    return struct.pack("<5I", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi])
+
+
+def gather(depsgraph, view, cache, keep):
+    """場面の形を view の座標で集める。keep(インスタンス, 物, 行列) が偽の物は省く。
+    返すのは、形のバイト列の並び、素材（評価後。None もある）、サンの向き（ワールド）"""
+    mats, mat_no = [], {}
+
+    def material(m):
+        key = m.original.as_pointer() if m else 0
+        if key not in mat_no:
+            mat_no[key] = len(mats)
+            mats.append(m)
+        return mat_no[key]
+
+    pos, nor, tri_mat, tri_obj, strokes = [], [], [], [], []
+    sun = None
+    for no, inst in enumerate(depsgraph.object_instances):
+        ob = inst.object
+        if ob.type == "LIGHT" and ob.data.type == "SUN" and sun is None:
+            sun = np.array(inst.matrix_world, np.float64)[:3, 2]
+        if not inst.show_self or ob.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META", "CURVES"}:
+            continue
+        mw = view @ np.array(inst.matrix_world, np.float64)
+        if not keep(inst, ob, mw):
+            continue
+        # 使い回す形は 1 回だけ読む
+        key = ob.data.as_pointer() if ob.type == "MESH" else None
+        shape = cache.get(key) if key else None
+        if shape is None:
+            shape = read_shape(ob)
+            if key:
+                cache[key] = shape
+        co, tv, cn, mi, lines = shape
+        co = (co @ mw[:3, :3].T + mw[:3, 3]).astype(np.float32)
+        strokes += [co[i] for i in lines]
+        n = len(mi)
+        if n == 0:
+            continue
+        m3 = mw[:3, :3]
+        nm = np.linalg.inv(m3) if abs(np.linalg.det(m3)) > 1e-12 else m3.T
+        slots = [material(s.material) for s in ob.material_slots] or [material(None)]
+        wn = cn @ nm
+        wn /= np.maximum(np.linalg.norm(wn, axis=1, keepdims=True), 1e-12)
+        pos.append(co[tv].ravel())
+        nor.append(wn.astype(np.float32).ravel())
+        tri_mat.append(np.array(slots, np.uint32)[np.clip(mi, 0, len(slots) - 1)])
+        tri_obj.append(np.full(n, no, np.uint32))
+    out = [struct.pack("<I", sum(len(m) for m in tri_mat))]
+    out += [a.tobytes() for group in (pos, nor, tri_mat, tri_obj) for a in group]
+    out.append(struct.pack("<I", len(strokes)))
+    for p in strokes:
+        out += [struct.pack("<I", len(p)), p.tobytes()]
+    return out, mats, sun
+
+
+def conditions(hs, size, margin, flags, vm, persp, proj, near, view, sun, mats):
+    """描く条件。並びは src/blender.rs の draw と同じ。vm は形の座標からカメラの座標への行列、view はワールドから"""
+    # サンがなければ、カメラの左上の手前から照らす
+    light = view[:3, :3] @ sun if sun is not None else np.array([-0.55, -0.6, 0.6])
+    out = struct.pack("<3I2fI", 0x31474E48, *size, hs.paper, margin, flags)
+    out += struct.pack("<12f", *vm[:3].ravel())
+    out += struct.pack("<I", int(persp))
+    out += struct.pack("<6f", proj[0][0], proj[0][2], proj[0][3], proj[1][1], proj[1][2], proj[1][3])
+    out += struct.pack("<7f", near, *view[:3, 2], *light)
+    out += struct.pack("<I", SKY_NO[hs.sky])
+    out += struct.pack("<7f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.line, hs.crease)
+    for i in range(5):
+        out += struct.pack("<I2f", INK_NO[getattr(hs, f"ink{i}")], getattr(hs, f"amount{i}"), getattr(hs, f"force{i}"))
+    return out + struct.pack("<I", len(mats)) + b"".join(mats)
+
+
+def camera_projection(cam, depsgraph, width, height):
+    r = depsgraph.scene.render
+    return cam.calc_matrix_camera(depsgraph, x=width, y=height, scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)
+
+
+def render_size(scene):
+    k = scene.render.resolution_percentage / 100.0
+    return max(1, int(scene.render.resolution_x * k)), max(1, int(scene.render.resolution_y * k))
+
+
+def export(depsgraph, width, height, path):
+    """F12: 場面を 1 つのファイルに書く。形はカメラの座標で、写らない物は省く"""
+    cam = depsgraph.scene_eval.camera
+    hs = depsgraph.scene.hanga
+    if cam is None:
+        raise RuntimeError("カメラがありません")
+    if cam.data.type == "PANO":
+        raise RuntimeError("パノラマのカメラでは描けません")
+    view = SWAP @ np.array(cam.matrix_world.normalized().inverted(), np.float64)
+    proj = camera_projection(cam, depsgraph, width, height)
+    persp = cam.data.type == "PERSP"
+    geo, mats, sun = gather(depsgraph, view, {}, lambda _i, ob, mw: not outside(ob, mw, proj, persp))
+    with open(path, "wb") as f:
+        f.write(conditions(hs, (width, height), hs.margin, 1, np.eye(4), persp, proj, cam.data.clip_start, view, sun, [material_bytes(m) for m in mats]))
+        f.writelines(geo)
+
+
+def ready_bin():
+    # zip から入れると、実行の許可が落ちることがある
+    mode = os.stat(BIN).st_mode
+    if not mode & stat.S_IXUSR:
+        os.chmod(BIN, mode | stat.S_IXUSR)
+
+
+def read_shape(ob):
+    """評価後の形: 頂点、三角形の頂点の番号、三角形の角の法線、素材の番号、線（頂点の番号の並び）"""
+    none = np.empty(0, np.int32)
+    try:
+        me = ob.to_mesh()
+    except RuntimeError:
+        me = None
+    if me is None:
+        return np.empty((0, 3)), none, np.empty((0, 3)), none, []
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    me.calc_loop_triangles()
+    n = len(me.loop_triangles)
+    tv, tl, mi = np.empty(n * 3, np.int32), np.empty(n * 3, np.int32), np.empty(n, np.int32)
+    cn, lines = np.empty((0, 3)), []
+    if n:
+        me.loop_triangles.foreach_get("vertices", tv)
+        me.loop_triangles.foreach_get("loops", tl)
+        me.loop_triangles.foreach_get("material_index", mi)
+        cn = np.empty(len(me.loops) * 3, np.float32)
+        me.corner_normals.foreach_get("vector", cn)
+        cn = cn.reshape(-1, 3)[tl]
+    elif len(me.edges):
+        # 太さのないカーブは、そのまま主版の線になる
+        lines = polylines(me)
+    ob.to_mesh_clear()
+    return co, tv, cn, mi, lines
+
+
+def outside(ob, mw, proj, persp):
+    """物を囲む箱が、画面の 1 つの辺の外にすっかり出ているか（余白の分のゆとりを見る）"""
+    if ob.type != "MESH":
+        return False
+    c = np.array(ob.bound_box, np.float64) @ mw[:3, :3].T + mw[:3, 3]
+    x, y, z = c[:, 0], c[:, 1], c[:, 2]
+    w = 1.5 * (y if persp else np.ones(8))
+    u = proj[0][0] * x - proj[0][2] * y + proj[0][3]
+    v = proj[1][1] * z - proj[1][2] * y + proj[1][3]
+    if not persp:
+        u, v = proj[0][0] * x + proj[0][3], proj[1][1] * z + proj[1][3]
+    return bool((y < 0).all() or (u > w).all() or (u < -w).all() or (v > w).all() or (v < -w).all())
+
+
+def polylines(me):
+    """辺だけのメッシュを、つながった線に分ける"""
+    ev = np.empty(len(me.edges) * 2, np.int32)
+    me.edges.foreach_get("vertices", ev)
+    near = {}
+    for a, b in ev.reshape(-1, 2).tolist():
+        near.setdefault(a, []).append(b)
+        near.setdefault(b, []).append(a)
+    out, used = [], set()
+    # 端から、残りは輪として
+    for start in sorted(near, key=lambda v: len(near[v]) == 2):
+        for first in near[start]:
+            if (min(start, first), max(start, first)) in used:
+                continue
+            line, a, b = [start], start, first
+            while True:
+                used.add((min(a, b), max(a, b)))
+                line.append(b)
+                nxt = [c for c in near[b] if (min(b, c), max(b, c)) not in used]
+                if len(near[b]) != 2 or not nxt:
+                    break
+                a, b = b, nxt[0]
+            out.append(np.array(line, np.int32))
+    return out
+
+
+class HangaRenderEngine(bpy.types.RenderEngine):
+    bl_idname = "HANGA"
+    bl_label = "Hanga（木版画）"
+    bl_use_preview = False
+    bl_use_eevee_viewport = True
+
+    def render(self, depsgraph):
+        scene = depsgraph.scene
+        w, h = render_size(scene)
+        with tempfile.TemporaryDirectory(prefix="hanga_") as tmp:
+            src, dst = os.path.join(tmp, "scene.hng"), os.path.join(tmp, "out.raw")
+            try:
+                self.update_stats("", "見る: 場面を書き出しています")
+                export(depsgraph, w, h, src)
+                ready_bin()
+                cmd = [BIN, "render", src, dst]
+                if scene.hanga.plates_dir:
+                    cmd.append(bpy.path.abspath(scene.hanga.plates_dir))
+                self.update_stats("", "彫って、摺っています")
+                p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                while True:
+                    try:
+                        _, err = p.communicate(timeout=0.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if self.test_break():
+                            p.kill()
+                            p.communicate()
+                            return
+                if p.returncode != 0:
+                    raise RuntimeError(err.decode("utf-8", "replace").strip()[-400:] or f"描画プログラムが止まりました（{p.returncode}）")
+                px = np.fromfile(dst, np.float32)
+            except (RuntimeError, OSError) as e:
+                self.report({"ERROR"}, f"Hanga: {e}")
+                return
+        px = px.reshape(h, w, 4)
+        if scene.render.use_border and scene.render.use_crop_to_border:
+            self.report({"WARNING"}, "Hanga: 範囲を限った描画は未対応なので、範囲の部分を切り出します")
+            r = scene.render
+            x0, y0 = int(r.border_min_x * w), int(r.border_min_y * h)
+            px = px[y0 : y0 + max(1, int(r.border_max_y * h) - y0), x0 : x0 + max(1, int(r.border_max_x * w) - x0)]
+        res = self.begin_result(0, 0, px.shape[1], px.shape[0])
+        res.layers[0].passes["Combined"].rect.foreach_set(np.ascontiguousarray(px).ravel())
+        self.end_result(res)
+
+    # ---- 3D ビューのプレビュー ----
+
+    def view_update(self, _context, depsgraph):
+        self._preview().note(depsgraph.updates)
+
+    def view_draw(self, context, depsgraph):
+        p = self._preview()
+        try:
+            p.request(context, depsgraph)
+        except (RuntimeError, OSError) as e:
+            p.status = f"エラー: {e}"
+        p.upload()
+        self.update_stats("Hanga", p.status)
+        if p.texture is None:
+            return
+        gpu.state.blend_set("ALPHA_PREMULT")
+        self.bind_display_space_shader(depsgraph.scene)
+        x0, y0, w, h = p.rect
+        draw_texture_2d(p.texture, (x0, y0), w, h)
+        self.unbind_display_space_shader()
+        gpu.state.blend_set("NONE")
+
+    def _preview(self):
+        p = getattr(self, "_pv", None)
+        if p is None or p.closed:
+            p = self._pv = Preview()
+        return p
+
+    def __del__(self):
+        p = getattr(self, "_pv", None)
+        if p is not None:
+            p.close()
+
+
+# 最後に視点や場面が変わってから、この秒数は下描きで描く
+HOLD = 0.25
+# 下描きの長い辺の画素数
+DRAFT = 800
+# 動いているプレビュー
+PREVIEWS = set()
+
+
+class Preview:
+    """描画プログラムを起動したままにして、別のスレッドで描く。形は変わったときだけ送る"""
+
+    def __init__(self):
+        self.tmp = tempfile.mkdtemp(prefix="hanga_view_")
+        self.cond = threading.Condition()
+        self.job = None  # (形のバイト列か None, 条件, 大きさ, 下描きか)
+        self.done = None  # (大きさ, 画素)
+        self.proc = None
+        self.closed = self.redraw = self.moving = False
+        self.geo_dirty = self.mat_dirty = True
+        self.shapes, self.mats, self.colors, self.sun = {}, [], [], None
+        self.local = None
+        self.sent = self.last = None
+        self.changed = self.lost = 0.0
+        self.texture, self.rect, self.status = None, (0, 0, 1, 1), "彫っています"
+        self.thread = threading.Thread(target=self.work, daemon=True)
+        self.thread.start()
+        PREVIEWS.add(self)
+
+    # ---- Blender のスレッド ----
+
+    def note(self, updates):
+        for u in updates:
+            i = u.id
+            if u.is_updated_geometry:
+                self.shapes.clear()
+            if isinstance(i, (bpy.types.Material, bpy.types.NodeTree, bpy.types.Image)):
+                self.mat_dirty = True
+            if isinstance(i, bpy.types.Object) and i.type == "CAMERA":
+                continue
+            if u.is_updated_geometry or u.is_updated_transform or isinstance(i, (bpy.types.Collection, bpy.types.Light)):
+                self.geo_dirty = True
+
+    def reset(self):
+        """やり直しなどで、中身が入れ替わったかもしれないとき"""
+        self.shapes.clear()
+        self.geo_dirty = self.mat_dirty = True
+
+    def request(self, context, depsgraph):
+        space, rv, region = context.space_data, context.region_data, context.region
+        hs = depsgraph.scene.hanga
+        # 失敗したら形が届いていないかもしれないので、少し置いてから、次に描き直すときに全部送る
+        if self.lost and time.monotonic() - self.lost > 2.0:
+            self.lost, self.geo_dirty, self.sent = 0.0, True, None
+        if space.local_view != self.local:
+            self.local, self.geo_dirty = space.local_view, True
+        geo = None
+        if self.geo_dirty:
+
+            def keep(inst, ob, _mw):
+                o = (inst.parent if inst.is_instance else ob).original
+                return o.visible_in_viewport_get(space)
+
+            geo, mats, self.sun = gather(depsgraph, np.eye(4), self.shapes, keep)
+            # 評価後の素材はすぐ無効になるので、番号で覚える
+            self.mats = [m.original.session_uid if m else None for m in mats]
+            self.geo_dirty, self.mat_dirty = False, True
+        by_uid = {m.session_uid: m for m in bpy.data.materials}
+        mats = [by_uid.get(u) for u in self.mats]
+        if self.mat_dirty:
+            self.colors = [struct.pack("<3f", *base_color(m.evaluated_get(depsgraph))) if m else None for m in mats]
+            self.mat_dirty = False
+        mats = [c + plate_bytes(m) if m and c else material_bytes(None) for m, c in zip(mats, self.colors)]
+
+        W, H = region.width, region.height
+        win = np.array(rv.window_matrix, np.float64)
+        view = SWAP @ np.array(rv.view_matrix, np.float64)
+        persp = abs(win[3][3] - 1.0) > 1e-6
+        rect, margin, flags = (0, 0, W, H), 0.0, 0
+        near = space.clip_start if persp else -space.clip_end / 2
+        cam = depsgraph.scene_eval.camera
+        if rv.view_perspective == "CAMERA" and cam and cam.type == "CAMERA" and cam.data.type != "PANO":
+            # カメラの枠の中だけを、F12 と同じ 1 枚の絵として描く
+            rw, rh = render_size(depsgraph.scene)
+            proj = np.array(camera_projection(cam, depsgraph, rw, rh), np.float64)
+            near, margin, flags = cam.data.clip_start, hs.margin, 1
+            box = []
+            for k, size in ((0, W), (1, H)):
+                a = win[k][k] / proj[k][k]
+                b = a * proj[k][2] - win[k][2] if persp else win[k][3] - a * proj[k][3]
+                box.append(((b - a + 1) / 2 * size, a * size))
+            rect = (box[0][0], box[1][0], box[0][1], box[1][1])
+            win = proj
+        now = time.monotonic()
+        # 拡大しても、領域の大きさより細かくは描かない
+        k = min(1.0, max(W, H) / max(rect[2], rect[3]))
+        size = [max(1, round(v * k)) for v in rect[2:]]
+
+        def make(size, flags):
+            return conditions(hs, size, margin, flags, view, persp, win, near, view, self.sun, mats)
+
+        full = make(size, flags | 4)
+        self.rect = rect
+        if geo is not None or full != self.last:
+            if self.last is not None:
+                self.changed = now
+            self.last = full
+        self.moving = now - self.changed < HOLD
+        if self.moving:
+            k = min(1.0, DRAFT / max(size))
+            size = [max(1, round(v * k)) for v in size]
+            full = make(size, flags | 2)
+        if geo is None and full == self.sent:
+            return
+        self.sent = full
+        with self.cond:
+            # まだ送っていない形は、次の頼みに引き継ぐ
+            if geo is None and self.job is not None:
+                geo = self.job[0]
+            self.job = (geo, full, size, self.moving)
+            self.cond.notify()
+
+    def upload(self):
+        with self.cond:
+            d, self.done = self.done, None
+        if d is not None:
+            (w, h), px = d
+            self.texture = gpu.types.GPUTexture((w, h), format="RGBA16F", data=gpu.types.Buffer("FLOAT", w * h * 4, px))
+
+    def close(self):
+        PREVIEWS.discard(self)
+        with self.cond:
+            self.closed = True
+            self.cond.notify()
+            p = self.proc
+        if p is not None:
+            p.kill()
+        self.thread.join(timeout=2.0)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ---- 別のスレッド（bpy には触らない） ----
+
+    def ask(self, *words):
+        self.proc.stdin.write("\t".join(words).encode() + b"\n")
+        self.proc.stdin.flush()
+        a = self.proc.stdout.readline().decode("utf-8", "replace").rstrip("\n").split("\t")
+        if a[0] != "ok":
+            raise RuntimeError(a[1] if len(a) > 1 else "描画プログラムが止まりました")
+
+    def work(self):
+        name = lambda n: os.path.join(self.tmp, n)
+        while True:
+            with self.cond:
+                while self.job is None and not self.closed:
+                    self.cond.wait()
+                if self.closed:
+                    break
+                (geo, cond, size, draft), self.job = self.job, None
+            try:
+                t = time.monotonic()
+                if self.proc is None or self.proc.poll() is not None:
+                    ready_bin()
+                    p = subprocess.Popen([BIN, "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                    with self.cond:
+                        self.proc = p
+                        if self.closed:
+                            p.kill()
+                if geo is not None:
+                    with open(name("geo"), "wb") as f:
+                        f.writelines(geo)
+                    self.ask("geom", name("geo"))
+                with open(name("cond"), "wb") as f:
+                    f.write(cond)
+                self.ask("draw", name("cond"), name("out"))
+                px = np.fromfile(name("out"), np.float32)
+                with self.cond:
+                    self.done = (size, px)
+                self.status = f"{'下描き' if draft else '摺り上がり'} {time.monotonic() - t:.2f} 秒"
+            except (RuntimeError, OSError, ValueError) as e:
+                if self.closed:
+                    break
+                self.status = f"エラー: {e}"
+                self.lost = time.monotonic()
+            self.redraw = True
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def redraw_timer():
+    """描けたときと、動きが止まったときに、3D ビューを描き直す"""
+    now, hit = time.monotonic(), False
+    for p in list(PREVIEWS):
+        if p.moving and now - p.changed >= HOLD:
+            p.moving, hit = False, True
+        if p.redraw:
+            p.redraw, hit = False, True
+    if hit:
+        redraw_views()
+    return 0.03
+
+
+def redraw_views(_self=None, _context=None):
+    wm = bpy.context.window_manager
+    for win in wm.windows if wm else ():
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+@bpy.app.handlers.persistent
+def after_undo(*_):
+    for p in list(PREVIEWS):
+        p.reset()
+
+
+def close_previews():
+    for p in list(PREVIEWS):
+        p.close()
+
+
+
+class HANGA_OT_color(bpy.types.Operator):
+    bl_idname = "hanga.use_standard"
+    bl_label = "絵具の色をそのまま出す"
+    bl_description = "カラーマネジメントのビュー変換を Standard にする（AgX などでは紙が灰色にくすむ）"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        v = context.scene.view_settings
+        v.view_transform = "Standard"
+        v.look = "None"
+        v.exposure, v.gamma = 0.0, 1.0
+        return {"FINISHED"}
+
+
+class Panel:
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    COMPAT_ENGINES = {"HANGA"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine == "HANGA"
+
+
+class HANGA_PT_suri(Panel, bpy.types.Panel):
+    bl_label = "摺り"
+    bl_context = "render"
+
+    def draw(self, context):
+        c, h = self.layout, context.scene.hanga
+        v = context.scene.view_settings
+        if v.view_transform != "Standard" or v.look != "None" or v.exposure != 0.0 or v.gamma != 1.0:
+            b = c.box()
+            b.label(text="ビュー変換で色が変わります", icon="ERROR")
+            b.operator("hanga.use_standard")
+        c.use_property_split = True
+        c.prop(h, "recipe")
+        c.prop(h, "sky")
+        for i in range(5):
+            col = c.column(align=True)
+            col.prop(h, f"ink{i}")
+            r = col.row(align=True)
+            r.use_property_split = False
+            r.prop(h, f"amount{i}", slider=True)
+            r.prop(h, f"force{i}", slider=True)
+        c.prop(h, "mura", slider=True)
+
+
+class HANGA_PT_hori(Panel, bpy.types.Panel):
+    bl_label = "彫り"
+    bl_context = "render"
+
+    def draw(self, context):
+        c, h = self.layout, context.scene.hanga
+        c.use_property_split = True
+        for p in ("line", "crease", "plates_dir"):
+            c.prop(h, p)
+
+
+class HANGA_PT_kami(Panel, bpy.types.Panel):
+    bl_label = "紙と手ざわり"
+    bl_context = "render"
+
+    def draw(self, context):
+        c, h = self.layout, context.scene.hanga
+        c.use_property_split = True
+        for p in ("paper", "margin", "grain", "baren", "fiber", "zure"):
+            c.prop(h, p)
+
+
+class HANGA_PT_material(Panel, bpy.types.Panel):
+    bl_label = "版（Hanga）"
+    bl_context = "material"
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine == "HANGA" and context.material
+
+    def draw(self, context):
+        c, m, s = self.layout, context.material, context.scene.hanga
+        h = m.hanga
+        c.use_property_split = True
+        n = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if m.node_tree else None
+        if n and not n.inputs["Base Color"].is_linked:
+            c.prop(n.inputs["Base Color"], "default_value", text="色")
+        else:
+            c.prop(m, "diffuse_color", text="色")
+        c.prop(h, "auto")
+        if not h.auto:
+            col = c.column(heading="彫る版", align=True)
+            for i in range(4):
+                ink = next(k[1] for k in INKS if k[0] == getattr(s, f"ink{i + 1}"))
+                col.prop(h, "plates", index=i, text=f"{i + 1}: {ink}")
+        c.prop(h, "line")
+        c.prop(h, "shade")
+        c.prop(h, "bokashi")
+
+
+CLASSES = (HangaScene, HangaMaterial, HangaRenderEngine, HANGA_OT_color, HANGA_PT_suri, HANGA_PT_hori, HANGA_PT_kami, HANGA_PT_material)
+# Blender の標準のパネルのうち、このエンジンでも意味のあるもの
+SHARED = (
+    "RENDER_PT_format", "RENDER_PT_frame_range", "RENDER_PT_output", "RENDER_PT_color_management",
+    "MATERIAL_PT_viewport", "EEVEE_MATERIAL_PT_context_material", "DATA_PT_lens", "DATA_PT_camera",
+    "DATA_PT_context_light", "DATA_PT_context_camera",
+)  # fmt: skip
+
+
+def shared_panels():
+    for name in SHARED:
+        p = getattr(bpy.types, name, None)
+        if p is not None and hasattr(p, "COMPAT_ENGINES"):
+            yield p
+
+
+def register():
+    # どの設定を変えても、プレビューを描き直す
+    for c in (HangaScene, HangaMaterial):
+        for p in c.__annotations__.values():
+            p.keywords.setdefault("update", redraw_views)
+    for c in CLASSES:
+        bpy.utils.register_class(c)
+    bpy.types.Scene.hanga = PointerProperty(type=HangaScene)
+    bpy.types.Material.hanga = PointerProperty(type=HangaMaterial)
+    for p in shared_panels():
+        p.COMPAT_ENGINES.add("HANGA")
+    bpy.app.timers.register(redraw_timer, persistent=True)
+    for h in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        h.append(after_undo)
+    atexit.register(close_previews)
+
+
+def unregister():
+    atexit.unregister(close_previews)
+    for h in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if after_undo in h:
+            h.remove(after_undo)
+    if bpy.app.timers.is_registered(redraw_timer):
+        bpy.app.timers.unregister(redraw_timer)
+    close_previews()
+    for p in shared_panels():
+        p.COMPAT_ENGINES.discard("HANGA")
+    del bpy.types.Material.hanga
+    del bpy.types.Scene.hanga
+    for c in reversed(CLASSES):
+        bpy.utils.unregister_class(c)

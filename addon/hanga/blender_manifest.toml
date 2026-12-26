@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "hanga"
+version = "0.2.0"
+name = "Hanga"
+tagline = "3D の場面を版木に彫り、和紙に摺るレンダラー"
+maintainer = "hanga"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+# 同梱の描画プログラム（bin/hanga）は Apple Silicon の macOS 用
+platforms = ["macos-arm64"]
+
+[permissions]
+files = "描く場面を一時フォルダに書き出し、選んだフォルダに版の絵を書く"

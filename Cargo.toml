@@ -1,0 +1,12 @@
+[package]
+name = "hanga"
+version = "0.1.0"
+edition = "2021"
+description = "3D の場面を版に彫り、和紙に摺るレンダラー（試作）"
+
+[dependencies]
+png = "0.18"
+rayon = "1"
+
+[profile.release]
+debug = 1
