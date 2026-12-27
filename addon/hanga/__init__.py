@@ -77,6 +77,7 @@ class HangaScene(bpy.types.PropertyGroup):
     kage_akarusa: FloatProperty(name="影の中の明るさ", description="光の届かない所を、空の開けた方からの弱い光でどれだけ彫るか。0 なら影は真っ黒", default=0.16, min=0.0, max=1.0)
     kyojaku: FloatProperty(name="強弱", description="広い面に、彫り残した黒と、さらった白のまとまりを作る強さ。0 なら同じ調子で彫る", default=0.7, min=0.0, max=1.5)
     taihi: FloatProperty(name="明暗の対比", description="暗い物の後ろを明るく、明るい物の後ろを暗く彫って、形を立てる強さ", default=0.7, min=0.0, max=1.0)
+    suji: FloatProperty(name="光の筋", description="空に見える日や月（自分で光る素材）から、放射状に彫る強さ。空が「紙のまま」では効かない", default=0.7, min=0.0, max=1.0)
     arasa: FloatProperty(name="手前の荒さ", description="手前の物を大きな刀で荒く、奥の物を細かく彫る強さ。0 なら、どこも同じ大きさ", default=0.7, min=0.0, max=2.0)
     recipe: EnumProperty(
         name="摺り",
@@ -483,7 +484,7 @@ def conditions(hs, size, margin, flags, vm, persp, proj, near, view, sun, lights
     out += struct.pack("<2I", SKY_NO[hs.sky], kage)
     out += struct.pack("<20f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.line, hs.crease, hs.yokuyo, hs.hoso, hs.iro, hs.boka, hs.sen, hs.kasumi, hs.kasumi_futosa, hs.kasumi_oku, hs.kasumi_katachi, hs.enkin, *view[:3, 0])
     shiro = hs.sakufu == "SHIRO"
-    out += struct.pack("<I18f", shiro, hs.haba, hs.kuro, hs.kage_akarusa, hs.kyojaku, hs.arasa, hs.taihi, *view[:3].ravel()) + light_bytes(view, lights if shiro else [])
+    out += struct.pack("<I19f", shiro, hs.haba, hs.kuro, hs.kage_akarusa, hs.kyojaku, hs.arasa, hs.taihi, hs.suji, *view[:3].ravel()) + light_bytes(view, lights if shiro else [])
     for i in range(5):
         out += struct.pack("<I2f", INK_NO[getattr(hs, f"ink{i}")], getattr(hs, f"amount{i}"), getattr(hs, f"force{i}"))
     return out + struct.pack("<I", len(mats)) + b"".join(mats)
@@ -982,7 +983,7 @@ class HANGA_PT_hori(Panel, bpy.types.Panel):
         c, h = self.layout, context.scene.hanga
         c.use_property_split = True
         nishikie = ("line", "yokuyo", "hoso", "crease", "iro", "boka", "kage", "sen", "enkin")
-        for p in ("haba", "kuro", "kage_akarusa", "taihi", "kyojaku", "arasa", "line", "hoso", "crease", "enkin") if h.sakufu == "SHIRO" else nishikie:
+        for p in ("haba", "kuro", "kage_akarusa", "taihi", "suji", "kyojaku", "arasa", "line", "hoso", "crease", "enkin") if h.sakufu == "SHIRO" else nishikie:
             c.prop(h, p)
         c.prop(h, "kasumi")
         if h.kasumi:
