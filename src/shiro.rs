@@ -1,5 +1,5 @@
 //! 白黒の木版: 真っ黒な板から始めて、光の当たる所だけを彫り起こす。刀は、丸刀・三角刀・平刀を使い分ける。
-//! 灰色は使わない。明るさは、彫り跡の太さと間隔だけで出す。刀の向きは、面の向きと光の向きから決める。
+//! 灰色は使わない。明るさは、彫り跡と、さらった所に残す山の、太さと間隔だけで出す。刀の向きは、面の向きと光の向きから決める。
 
 use crate::carve::{blur, engrave, visible};
 use crate::math::*;
@@ -236,6 +236,8 @@ const KURO: f32 = 0.12;
 const SHIRO: f32 = 0.90;
 /// これより暗い所は彫らない
 const DARK: f32 = 0.07;
+/// これより明るい所は、先に広くさらって、細い山だけを残す
+const SARAU: f32 = 0.56;
 
 /// 空間の中のむら（0〜1）
 fn mura(p: V3, seed: u32) -> f32 {
@@ -700,36 +702,51 @@ pub fn hori(
     // 刀の幅を変えたら、彫り跡の長さも合わせて変える
     let unit = set.haba / 1.15;
     let mut white = vec![0.0f32; w * h];
-    for (no, i, j) in seeds {
+    // 明るい所は、白を彫り重ねると黒いかけらが散らかるので、残す山のほうを彫り跡と同じ流れの線で決める
+    // 境が細かく入り組まないように、ならした明るさで分ける
+    let nada = (0..if set.draft { 2 } else { 6 }).fold(tone.clone(), |a, _| blur_in(&a));
+    let dekiru = |g: usize| masu[g].katana != 3 && !blank(masu[g].part) && !(masu[g].part < SORA && fine(masu[g].part)) && tone[g] > SARAU - 0.15;
+    let mut a: Vec<f32> = (0..gw * gh).map(|g| (dekiru(g) && nada[g] > SARAU) as u8 as f32).collect();
+    // 細い枝や角を丸めてから、小さな島をまわりに合わせる。影のようにはっきり暗い所は残す
+    a = (0..if set.draft { 2 } else { 4 }).fold(a, |a, _| blur_in(&a)).iter().enumerate().map(|(g, &a)| (dekiru(g) && a > 0.5) as u8 as f32).collect();
+    let least = (8.0 * (ppm / step as f32).powi(2)) as usize;
+    drop_specks(&mut a, gw, &vec![0.0; gw * gh], least);
+    let mut b: Vec<f32> = a.iter().map(|a| 1.0 - a).collect();
+    drop_specks(&mut b, gw, &(0..gw * gh).map(|g| !dekiru(g) as u8 as f32).collect::<Vec<_>>(), least);
+    let akarui: Vec<bool> = b.iter().map(|&b| b < 0.5).collect();
+    // q から刀の流れをたどる。ok は、そこへ進んでよいか
+    let nagare = |q: (f32, f32), sign: f32, long: f32, ok: &dyn Fn((f32, f32), usize) -> bool| {
+        let g = cell_at(q.0, q.1).unwrap_or(0);
+        let (mut p, mut d, mut a) = (q, (masu[g].d.0 * sign, masu[g].d.1 * sign), vec![]);
+        while a.len() as f32 * st < long {
+            let Some(m) = cell_at(p.0, p.1) else { break };
+            let e = masu[m].d;
+            let k = if e.0 * d.0 + e.1 * d.1 < 0.0 { -1.0 } else { 1.0 };
+            let e = (e.0 * k, e.1 * k);
+            if e.0 * d.0 + e.1 * d.1 < 0.8 {
+                break;
+            }
+            let r = (p.0 + e.0 * st, p.1 + e.1 * st);
+            let Some(n) = cell_at(r.0, r.1) else { break };
+            if masu[n].part != masu[g].part || !ok(r, n) {
+                break;
+            }
+            a.push(r);
+            (p, d) = (r, e);
+        }
+        a
+    };
+    for &(no, i, j) in &seeds {
         let q = ((i as f32 + hash(i, j, 62)) * s * ppm, (j as f32 + hash(i, j, 63)) * s * ppm);
         let Some(g) = cell_at(q.0, q.1) else { continue };
         let (t, part) = (tone[g], masu[g].part);
-        if t < DARK || blank(part) || !clear(&drawn, q.0, q.1, part, gap(t, g)) {
+        if t < DARK || akarui[g] || blank(part) || !clear(&drawn, q.0, q.1, part, gap(t, g)) {
             continue;
         }
         let no_ = masu[g].katana;
         let long = KATANA[no_].long * size[g] / KATANA[no_].gap;
         let long = lerp(6.0, 24.0, hash(i, j, 64)) * unit * long * lerp(0.6, 1.0, t) * ppm;
-        let run = |sign: f32, long: f32| {
-            let (mut p, mut d, mut a) = (q, (masu[g].d.0 * sign, masu[g].d.1 * sign), vec![]);
-            while a.len() as f32 * st < long {
-                let Some(m) = cell_at(p.0, p.1) else { break };
-                let e = masu[m].d;
-                let k = if e.0 * d.0 + e.1 * d.1 < 0.0 { -1.0 } else { 1.0 };
-                let e = (e.0 * k, e.1 * k);
-                if e.0 * d.0 + e.1 * d.1 < 0.8 {
-                    break;
-                }
-                let r = (p.0 + e.0 * st, p.1 + e.1 * st);
-                let Some(n) = cell_at(r.0, r.1) else { break };
-                if masu[n].part != part || tone[n] < DARK * 0.8 || !clear(&drawn, r.0, r.1, part, gap(tone[n], n) * 0.72) {
-                    break;
-                }
-                a.push(r);
-                (p, d) = (r, e);
-            }
-            a
-        };
+        let run = |sign: f32, long: f32| nagare(q, sign, long, &|r, n| tone[n] >= DARK * 0.8 && clear(&drawn, r.0, r.1, part, gap(tone[n], n) * 0.72));
         let k = lerp(0.3, 0.7, hash(i, j, 65));
         let mut line: Vec<(f32, f32)> = run(-1.0, long * k).into_iter().rev().collect();
         line.push(q);
@@ -779,6 +796,53 @@ pub fn hori(
             }
         }
     }
+
+    // さらった所に残す、細い山
+    let mut yama = vec![0.0f32; w * h];
+    let sukima = |t: f32, g: usize| set.haba * ppm * size[g] * lerp(0.95, 2.3, ((t - SARAU) / (1.0 - SARAU)).clamp(0.0, 1.0));
+    let mut drawn: Vec<Vec<(f32, f32, u32)>> = vec![vec![]; cw * ch];
+    for &(no, i, j) in &seeds {
+        let q = ((i as f32 + hash(i, j, 162)) * s * ppm, (j as f32 + hash(i, j, 163)) * s * ppm);
+        let Some(g) = cell_at(q.0, q.1) else { continue };
+        let (t, part) = (tone[g], masu[g].part);
+        if !akarui[g] || t > 0.97 || !clear(&drawn, q.0, q.1, part, sukima(t, g)) {
+            continue;
+        }
+        let long = lerp(7.0, 26.0, hash(i, j, 164)) * unit * size[g] * ppm;
+        let ok = |r: (f32, f32), n: usize| nada[n] > SARAU - 0.05 && tone[n] < 0.99 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6);
+        let k = lerp(0.3, 0.7, hash(i, j, 165));
+        let mut line: Vec<(f32, f32)> = nagare(q, -1.0, long * k, &ok).into_iter().rev().collect();
+        line.push(q);
+        line.extend(nagare(q, 1.0, long * (1.0 - k), &ok));
+        let n = line.len();
+        if (n as f32) * st < 2.6 * unit.min(1.0) * size[g] * ppm {
+            continue;
+        }
+        for p in &line {
+            drawn[(p.1 / cell) as usize * cw + (p.0 / cell) as usize].push((p.0, p.1, part));
+        }
+        let id = (no * 1e6) as i32;
+        let wd: Vec<f32> = (0..n)
+            .map(|k| {
+                let u = k as f32 / (n - 1) as f32;
+                let t = cell_at(line[k].0, line[k].1).map_or(1.0, |g| tone[g]);
+                let e = ((t - SARAU) / (1.0 - SARAU)).clamp(0.0, 1.0);
+                (set.haba * ppm * size[g] * lerp(0.80, 0.22, e.powf(0.55))).min(0.14 * n as f32 * st) * (4.0 * u * (1.0 - u)).powf(0.6) * (0.7 + 0.6 * noise(u * 6.0, id as f32, 166))
+            })
+            .collect();
+        engrave(&mut yama, w, h, &line, &wd);
+    }
+    let hiroi: Vec<f32> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let at = |s: u32| (noise(x / ppm * 0.5, y / ppm * 0.5, s) - 0.5) * 0.8 * ppm;
+            let of = |x: f32, y: f32| cell_at(x, y).filter(|&g| masu[g].part == bound[i]);
+            of(x + at(97), y + at(98)).or_else(|| of(x, y)).is_some_and(|g| akarui[g]) as u8 as f32
+        })
+        .collect();
+    let hiroi = blur(&hiroi, w, h, 0.17 * ppm);
+    white.par_iter_mut().enumerate().for_each(|(i, o)| *o = o.max(smooth(0.36, 0.64, hiroi[i])) * (1.0 - yama[i]));
 
     // 物の境: 明るい所には細い山を残し、暗い所では細く彫って形を見せる
     let at = |i: usize| (i / w / step) * gw + i % w / step;
