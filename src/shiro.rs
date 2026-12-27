@@ -434,7 +434,9 @@ pub fn hori(
 
     // 光と空の明るさを、この絵の中での割合にする。光がほとんど届かない絵では、空の明るさで彫る
     let body: Vec<&Masu> = masu.iter().filter(|m| m.part < KASUMI).collect();
-    let top = rank(body.iter().map(|m| m.hi).filter(|&e| e > 0.0).collect(), 0.97);
+    // 自分で光る物は、光のすぐそばにあって桁違いに明るいことがあるので、ほかの物だけで基準を決める
+    let top = rank(body.iter().filter(|m| m.glow <= 0.0).map(|m| m.hi).filter(|&e| e > 0.0).collect(), 0.97);
+    let top = if top > 0.0 { top } else { rank(body.iter().map(|m| m.hi).filter(|&e| e > 0.0).collect(), 0.97) };
     let sky = rank(body.iter().map(|m| m.open).collect(), 0.97).max(0.05);
     let lit = body.iter().filter(|m| m.hi > 0.05 * top).count() as f32 / body.len().max(1) as f32;
     let weak = lerp(1.0, set.kage, smooth(0.02, 0.15, lit));
@@ -674,7 +676,7 @@ pub fn hori(
                 let u = if flip { 1.0 - u } else { u };
                 let Some(g) = cell_at(line[k].0, line[k].1) else { return 0.0 };
                 let (t, (a, b)) = (tone[g], KATANA[no_].wide);
-                gap(t, g) * lerp(a, b, t.powf(1.3)) * lerp(1.0, 1.35, smooth(0.86, 1.0, t)) * Katana::shape(no_, u) * (0.86 + 0.28 * noise(u * 5.0, id as f32, 66))
+                gap(t, g) * lerp(a, b, t.powf(1.3)) * lerp(1.0, if no_ == 3 { 1.7 } else { 1.35 }, smooth(0.86, 1.0, t)) * Katana::shape(no_, u) * (0.86 + 0.28 * noise(u * 5.0, id as f32, 66))
             })
             .collect();
         // 手のゆれ
