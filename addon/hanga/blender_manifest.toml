@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "hanga"
-version = "0.10.0"
+version = "0.11.0"
 name = "Hanga"
 tagline = "3D の場面を版木に彫り、和紙に摺るレンダラー"
 maintainer = "hanga"
