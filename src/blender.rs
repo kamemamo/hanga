@@ -332,7 +332,10 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let sky = r.u()?;
     // 落ちる影: 0 なし、1 絵の大半が影になるときはやめる、2 いつも
     let kage = r.u()?;
-    let [grain, baren, kami, zure, mura] = r.fs()?;
+    let [grain, baren, kami, zure, mura, maisu] = r.fs()?;
+    // 版木の減り。見当も甘くなるので、版ずれも増える
+    let itami = crate::heri::itami(maisu);
+    let zure = zure * (1.0 + 1.2 * itami);
     let touch = Touch { grain, baren, paper: kami, zure, mura };
     let [line, crease, power, hoso, iro, boka, sen] = r.fs()?;
     // すやり霞: 段の数（0 なら出さない）、太さ、最初の帯を立てる奥行き（0 なら自動）、形の番号
@@ -753,7 +756,8 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         let zai: Vec<Zai> = mats.iter().map(|m| Zai { rgb: m.rgb, thin: m.sukeru != 0, line: m.line, hikaru: m.hikaru, katana: m.katana }).collect();
         let set = Set { haba, kuro, kyojaku, taihi, suji, view: world, enkin: arasa, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up };
         let cut = hori(&v, men, &key, |k| k >= OBJ && k < KASUMI, ki, inn, &zai, &hikari, &bar, &strokes, &set);
-        let block = [Block { ink: vec![1.0; w * h], cut }];
+        let mut block = [Block { ink: vec![1.0; w * h], cut }];
+        crate::heri::herasu(&mut block[0], KEY, w, h, ppm, itami);
         if let Some(d) = dir {
             std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
             crate::save_blocks(d, &v, &block)?;
@@ -783,6 +787,9 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         // 角を刃の分だけ丸める
         let m = blur(&m, w, h, (0.10 * ppm).max(0.5));
         blocks[KEY].cut.par_iter_mut().zip(&m).for_each(|(c, &m)| *c = c.max(smooth(0.30, 0.60, m)));
+    }
+    for (p, b) in blocks.iter_mut().enumerate() {
+        crate::heri::herasu(b, p, w, h, ppm, itami);
     }
     if let Some(d) = dir {
         std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;

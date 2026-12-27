@@ -6,6 +6,7 @@ mod carve;
 mod enkin;
 mod fude;
 mod haishoku;
+mod heri;
 mod horisen;
 mod hoso;
 mod ink;
