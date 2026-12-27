@@ -733,7 +733,7 @@ pub fn hori(
     // 明るい所は、白を彫り重ねると黒いかけらが散らかるので、残す山のほうを彫り跡と同じ流れの線で決める
     // 境が細かく入り組まないように、ならした明るさで分ける
     let nada = (0..if set.draft { 2 } else { 6 }).fold(tone.clone(), |a, _| blur_in(&a));
-    let dekiru = |g: usize| masu[g].katana != 3 && !blank(masu[g].part) && !(masu[g].part < SORA && fine(masu[g].part)) && tone[g] > SARAU - 0.15;
+    let dekiru = |g: usize| !blank(masu[g].part) && !(masu[g].part < SORA && fine(masu[g].part)) && tone[g] > SARAU - 0.15;
     let mut a: Vec<f32> = (0..gw * gh).map(|g| (dekiru(g) && nada[g] > SARAU) as u8 as f32).collect();
     // 細い枝や角を丸めてから、小さな島をまわりに合わせる。影のようにはっきり暗い所は残す
     a = (0..if set.draft { 2 } else { 4 }).fold(a, |a, _| blur_in(&a)).iter().enumerate().map(|(g, &a)| (dekiru(g) && a > 0.5) as u8 as f32).collect();
@@ -834,6 +834,13 @@ pub fn hori(
             if n < 3 || (n as f32) * st < if part < SORA && fine(part) { 0.9 } else { 2.2 * size[g] } * unit.min(1.0) * ppm {
                 continue;
             }
+            // 紙では、白くさらう所からわずかにはみ出す彫り跡は彫らない。四角い端が並んで、境がこぶのように見える
+            if no_ == 3 {
+                let soto = line.iter().filter(|p| cell_at(p.0, p.1).is_some_and(|g| !akarui[g])).count();
+                if soto < n && soto as f32 * st < 3.0 * gap(t, g) {
+                    continue;
+                }
+            }
             for p in &line {
                 drawn[(p.1 / cell) as usize * cw + (p.0 / cell) as usize].push((p.0, p.1, part));
             }
@@ -902,6 +909,8 @@ pub fn hori(
     // さらった所に残す、細い山
     let mut yama = vec![0.0f32; w * h];
     let sukima = |t: f32, g: usize| set.haba * ppm * size[g] * lerp(0.95, 2.3, ((t - SARAU) / (1.0 - SARAU)).clamp(0.0, 1.0));
+    // これより明るければ、山を残さず真っ白にさらう。灯りを透かす紙は、線が多いとガラスに見えるので、早めに白くする。灯りそのものには残さない
+    let shiroi = |g: usize| if masu[g].katana != 3 { 0.97 } else if masu[g].glow > 0.0 { 0.0 } else { 0.84 };
     let mut drawn: Vec<Vec<(f32, f32, u32)>> = vec![vec![]; cw * ch];
     for &(no, i, j) in &seeds {
         let q = ((i as f32 + hash(i, j, 162)) * s * ppm, (j as f32 + hash(i, j, 163)) * s * ppm);
@@ -910,15 +919,15 @@ pub fn hori(
             let Tsugi { q, no, i, j, .. } = o;
             let Some(g) = cell_at(q.0, q.1) else { continue };
             let (t, part) = (tone[g], masu[g].part);
-            if !akarui[g] || t > 0.97 || !clear(&drawn, q.0, q.1, part, sukima(t, g)) {
+            if !akarui[g] || t > shiroi(g) || !clear(&drawn, q.0, q.1, part, sukima(t, g)) {
                 continue;
             }
             let long = lerp(8.0, 32.0, o.long) * unit * size[g] * ppm;
             // 白くさらった所へは、長短を付けて抜く。境でそろって止めると、角の細い影が縫い目のように見える
             let nokori = std::cell::Cell::new(0.0);
-            let nobasu = |n: u32| nokori.set(hash(i, j, 166 + n) * NUKI * unit * size[g] * ppm / st);
+            let nobasu = |n: u32| nokori.set(hash(i, j, 166 + n) * if masu[g].katana == 3 { NUKI * 0.3 } else { NUKI } * unit * size[g] * ppm / st);
             let ok = |r: (f32, f32), n: usize| {
-                if tone[n] >= 0.97 {
+                if tone[n] >= shiroi(n) {
                     nokori.set(nokori.get() - 1.0);
                 }
                 nada[n] > SARAU - 0.05 && nokori.get() >= 0.0 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6)
@@ -955,7 +964,8 @@ pub fn hori(
         .into_par_iter()
         .map(|i| {
             let (x, y) = ((i % w) as f32, (i / w) as f32);
-            let at = |s: u32| (noise(x / ppm * 0.5, y / ppm * 0.5, s) - 0.5) * 0.8 * ppm;
+            let yure = if masu[(i / w / step) * gw + i % w / step].katana == 3 { 0.3 } else { 0.8 };
+            let at = |s: u32| (noise(x / ppm * 0.5, y / ppm * 0.5, s) - 0.5) * yure * ppm;
             let of = |x: f32, y: f32| cell_at(x, y).filter(|&g| masu[g].part == bound[i]);
             of(x + at(97), y + at(98)).or_else(|| of(x, y)).is_some_and(|g| akarui[g]) as u8 as f32
         })
