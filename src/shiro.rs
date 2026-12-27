@@ -521,9 +521,17 @@ pub fn hori(
                     let (dx, dy) = (x - cx, y - cy);
                     let l = dx.hypot(dy).max(1e-3);
                     let far = (l - r).max(0.0) / (r * 2.0 + 14.0);
-                    let ray = noise(dx / l * 5.5 + 40.0, dy / l * 5.5 + 40.0, 91) * 0.6 + noise(dx / l * 13.0 + 80.0, dy / l * 13.0 + 80.0, 92) * 0.4 - 0.5;
+                    let ray = noise(dx / l * 5.5 + 40.0, dy / l * 5.5 + 40.0, 121) * 0.6 + noise(dx / l * 13.0 + 80.0, dy / l * 13.0 + 80.0, 122) * 0.4;
                     let near = (-far * 0.9).exp();
-                    (t + set.suji * (near * 0.75 + ray * 2.2 * (-far * 0.35).exp() * if set.sky == 3 { near } else { 1.0 })).clamp(0.0, 1.0)
+                    if set.sky == 3 {
+                        return (t + set.suji * near * (0.75 + (ray - 0.5) * 2.2 * (-far * 0.35).exp())).clamp(0.0, 1.0);
+                    }
+                    // 明るい空では、暗い帯を挟まないと筋が見えない。帯は日から離れるほど濃くする
+                    let band = lerp(-1.0, 1.0, smooth(0.36, 0.60, ray));
+                    let mid = lerp(t, t.min(0.60), set.suji.min(1.0));
+                    let t = mid + set.suji * (near * 0.50 + band * 0.46 * smooth(0.0, 0.5, far) * (-far * 0.12).exp());
+                    // 白く抜くのは日のまわりだけで、ほかには細い山を残す
+                    t.clamp(0.0, lerp(1.0, 0.93, set.suji.min(1.0) * smooth(0.05, 0.3, far)))
                 })
             }
             _ => level(rate(m) / white, g),
