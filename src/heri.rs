@@ -37,6 +37,10 @@ pub fn herasu(b: &mut Block, p: usize, w: usize, h: usize, ppm: f32, u: f32) {
         let mut kizu = 0.42 * noise(x * 0.23 + 0.11 * y, y * 0.37, seed) + 0.33 * noise(x * 0.83 - 0.31 * y, y * 1.27, seed + 1) + 0.25 * noise(x * 2.9, y * 4.1, seed + 4);
         // 傷みは一様でなく、よく当たる所に集まる
         kizu += 0.75 * (fbm(x * 0.021, y * 0.027, seed + 2, 3) - 0.42);
+        // いちばん弱い所も、彫りたてでは欠けない。弱い順は変えずに、0 より上へ収める
+        if kizu < 0.15 {
+            kizu = 0.03 + 0.12 * ((kizu - 0.15) / 0.12).exp();
+        }
         let ochiru = u * (0.10 + 0.26 * yowai) + 0.05 * u * (0.5 - me);
         k *= smooth(ochiru - 0.025, ochiru + 0.025, kizu);
         // すり減り: 柔らかい夏目がへこみ、広い面にも絵具の乗らない筋ができる
@@ -71,5 +75,17 @@ mod tests {
         let (a, b) = (ban(1000.0), ban(10000.0));
         assert!(a.0 > b.0 && b.0 < 0.95 && b.0 > 0.3, "{a:?} {b:?}");
         assert!(b.1 > b.0 + 0.05, "{b:?}");
+    }
+    #[test]
+    fn a_wide_face_has_no_chips_on_the_second_print() {
+        let (w, h, ppm) = (1500, 1000, 4.0);
+        let kake = |n: f32| {
+            let mut b = Block { cut: vec![1.0; w * h], ink: vec![1.0; w * h] };
+            herasu(&mut b, 3, w, h, ppm, itami(n));
+            b.cut.iter().filter(|&&c| c < 0.9).count()
+        };
+        assert_eq!(kake(2.0), 0);
+        let (a, b) = (kake(1000.0), kake(10000.0));
+        assert!(b > a && b > 100 && b < w * h / 20, "{a} {b}");
     }
 }
