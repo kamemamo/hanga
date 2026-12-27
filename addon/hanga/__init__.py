@@ -709,7 +709,8 @@ class Preview:
         self.job = None  # (形のバイト列か None, 条件, 大きさ, 下描きか)
         self.done = None  # (大きさ, 画素)
         self.proc = None
-        self.closed = self.redraw = self.moving = False
+        self.closed = self.moving = False
+        self.redraw = 0  # 3D ビューを、あと何回描き直すか
         self.geo_dirty = self.mat_dirty = True
         self.shapes, self.mats, self.colors, self.sun, self.lights = {}, [], [], None, []
         self.local = None
@@ -874,7 +875,8 @@ class Preview:
                     break
                 self.status = f"エラー: {e}"
                 self.lost = time.monotonic()
-            self.redraw = True
+            # 1 回だけでは、開いた直後の絵が画面に出ないことがある
+            self.redraw = 2
         if self.proc is not None:
             self.proc.kill()
             self.proc.wait()
@@ -886,8 +888,8 @@ def redraw_timer():
     for p in list(PREVIEWS):
         if p.moving and now - p.changed >= HOLD:
             p.moving, hit = False, True
-        if p.redraw:
-            p.redraw, hit = False, True
+        if p.redraw > 0:
+            p.redraw, hit = p.redraw - 1, True
     if hit:
         redraw_views()
     return 0.03
