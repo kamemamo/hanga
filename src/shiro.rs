@@ -245,6 +245,12 @@ const ZURE: f32 = 0.38;
 /// 流れの向きのすきまを、横の間隔の何分の 1 まで詰めるか
 const TSUME: f32 = 1.9;
 
+/// これより明るい所の、彫り跡のすきまを埋める
+const UMERU: f32 = 0.2;
+
+/// 残した山を、白くさらった所へ抜く長さ（mm）の上限
+const NUKI: f32 = 12.0;
+
 /// 空間の中のむら（0〜1）
 fn mura(p: V3, seed: u32) -> f32 {
     let z = p.z.floor();
@@ -788,6 +794,23 @@ pub fn hori(
             .collect()
     };
     let mut matsu = std::collections::VecDeque::new();
+    // 1 本彫って、物の境の内側だけを板に写す
+    let mut utsusu = |white: &mut [f32], line: &[(f32, f32)], wd: &[f32], part: u32| {
+        engrave(&mut one, w, h, line, wd);
+        let m = wd.iter().copied().fold(0.0, f32::max) * 0.5 + 2.0;
+        let (lo, hi) = line.iter().fold(((f32::MAX, f32::MAX), (0.0f32, 0.0f32)), |(a, b), p| ((a.0.min(p.0), a.1.min(p.1)), (b.0.max(p.0), b.1.max(p.1))));
+        for y in (lo.1 - m).max(0.0) as usize..((hi.1 + m).max(0.0) as usize + 1).min(h) {
+            for x in (lo.0 - m).max(0.0) as usize..((hi.0 + m).max(0.0) as usize + 1).min(w) {
+                let i = y * w + x;
+                if one[i] > 0.0 {
+                    if bound[i] == part {
+                        white[i] = white[i].max(one[i]);
+                    }
+                    one[i] = 0.0;
+                }
+            }
+        }
+    };
     for &(no, i, j) in &seeds {
         let q = ((i as f32 + hash(i, j, 62)) * s * ppm, (j as f32 + hash(i, j, 63)) * s * ppm);
         matsu.push_back(Tsugi { q, no, i, j, long: hash(i, j, 64), kazu: taba(i, j) });
@@ -840,21 +863,40 @@ pub fn hori(
                     (p.0 + (noise(u * 0.3, id as f32, 67) - 0.5) * 0.3 * ppm, p.1 + (noise(u * 0.3, id as f32, 68) - 0.5) * 0.3 * ppm)
                 })
                 .collect();
-            engrave(&mut one, w, h, &line, &wd);
-            let m = wd.iter().copied().fold(0.0, f32::max) * 0.5 + 2.0;
-            let (lo, hi) = line.iter().fold(((f32::MAX, f32::MAX), (0.0f32, 0.0f32)), |(a, b), p| ((a.0.min(p.0), a.1.min(p.1)), (b.0.max(p.0), b.1.max(p.1))));
-            for y in (lo.1 - m).max(0.0) as usize..((hi.1 + m).max(0.0) as usize + 1).min(h) {
-                for x in (lo.0 - m).max(0.0) as usize..((hi.0 + m).max(0.0) as usize + 1).min(w) {
-                    let i = y * w + x;
-                    if one[i] > 0.0 {
-                        if bound[i] == part {
-                            white[i] = white[i].max(one[i]);
-                        }
-                        one[i] = 0.0;
-                    }
-                }
-            }
+            utsusu(&mut white, &line, &wd, part);
         }
+    }
+    // 彫り跡の端どうしのすきまは、黒い粒に見える。広く残った所に、細い刀を 1 本ずつ入れる
+    for &(no, i, j) in &seeds {
+        let q = ((i as f32 + hash(i, j, 262)) * s * ppm, (j as f32 + hash(i, j, 263)) * s * ppm);
+        let Some(g) = cell_at(q.0, q.1) else { continue };
+        let (t, part) = (tone[g], masu[g].part);
+        if t < UMERU || akarui[g] || blank(part) || masu[g].katana == 3 || part < SORA && fine(part) {
+            continue;
+        }
+        // まわりの、半径 r の中に、彫った所がないか
+        let kuroi = |p: (f32, f32), r: f32| {
+            (0..17).all(|k| {
+                let (a, l) = (k as f32 * std::f32::consts::TAU / 8.0, r * [0.0, 0.5, 1.0][(k as usize + 7) / 8]);
+                let (x, y) = (p.0 + a.cos() * l, p.1 + a.sin() * l);
+                x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 || white[y as usize * w + x as usize] < 0.4
+            })
+        };
+        let r = gap(t, g) * 0.42;
+        if !kuroi(q, r) {
+            continue;
+        }
+        let run = |sign: f32| nagare(q, sign, gap(t, g) * 3.0, &|p, n| tone[n] >= UMERU * 0.8 && kuroi(p, r * 0.7));
+        let mut line: Vec<(f32, f32)> = run(-1.0).into_iter().rev().collect();
+        line.push(q);
+        line.extend(run(1.0));
+        let n = line.len();
+        if n < 3 || n as f32 * st < gap(t, g) * 1.7 {
+            continue;
+        }
+        let k = (gap(t, g) * lerp(0.16, 0.9, t.powf(1.3))).min(0.3 * n as f32 * st);
+        let wd: Vec<f32> = (0..n).map(|i| k * Katana::shape(2, i as f32 / (n - 1) as f32) * (0.86 + 0.28 * no)).collect();
+        utsusu(&mut white, &line, &wd, part);
     }
 
     // さらった所に残す、細い山
@@ -872,10 +914,20 @@ pub fn hori(
                 continue;
             }
             let long = lerp(8.0, 32.0, o.long) * unit * size[g] * ppm;
-            let ok = |r: (f32, f32), n: usize| nada[n] > SARAU - 0.05 && tone[n] < 0.99 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6);
+            // 白くさらった所へは、長短を付けて抜く。境でそろって止めると、角の細い影が縫い目のように見える
+            let nokori = std::cell::Cell::new(0.0);
+            let nobasu = |n: u32| nokori.set(hash(i, j, 166 + n) * NUKI * unit * size[g] * ppm / st);
+            let ok = |r: (f32, f32), n: usize| {
+                if tone[n] >= 0.97 {
+                    nokori.set(nokori.get() - 1.0);
+                }
+                nada[n] > SARAU - 0.05 && nokori.get() >= 0.0 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6)
+            };
+            nobasu(0);
             let k = lerp(0.3, 0.7, hash(i, j, 165));
             let mut line: Vec<(f32, f32)> = nagare(q, -1.0, long * k, &ok).into_iter().rev().collect();
             line.push(q);
+            nobasu(1);
             line.extend(nagare(q, 1.0, long * (1.0 - k), &ok));
             let n = line.len();
             if (n as f32) * st < 2.6 * unit.min(1.0) * size[g] * ppm {
@@ -886,11 +938,13 @@ pub fn hori(
             }
             matsu.extend(okuru(&o, &line, sukima(t, g)));
             let id = (no * 1e6) as i32;
+            let akarusa: Vec<f32> = line.iter().map(|p| ((cell_at(p.0, p.1).map_or(1.0, |g| tone[g]) - SARAU) / (1.0 - SARAU)).clamp(0.0, 1.0)).collect();
+            let nara = (2.5 * unit * size[g] * ppm / st) as usize;
             let wd: Vec<f32> = (0..n)
                 .map(|k| {
                     let u = k as f32 / (n - 1) as f32;
-                    let t = cell_at(line[k].0, line[k].1).map_or(1.0, |g| tone[g]);
-                    let e = ((t - SARAU) / (1.0 - SARAU)).clamp(0.0, 1.0);
+                    // 明るさは、線に沿ってならす。細い影を横切る所だけが太いと、数珠のように見える
+                    let e = akarusa[k.saturating_sub(nara)..(k + nara + 1).min(n)].iter().sum::<f32>() / ((k + nara + 1).min(n) - k.saturating_sub(nara)) as f32;
                     (set.haba * ppm * size[g] * lerp(0.80, 0.22, e.powf(0.55))).min(0.14 * n as f32 * st) * (4.0 * u * (1.0 - u)).powf(0.6) * (0.7 + 0.6 * noise(u * 6.0, id as f32, 166))
                 })
                 .collect();
