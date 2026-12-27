@@ -1,7 +1,7 @@
 //! 配色: 素材ごとに彫る版の組み合わせを、絵全体を見て決める。
 //! 1 つずつ近い色を選ぶと、くすんだ色がみな同じ組み合わせに集まる。となり合う広い面が見分けられるように割り振る。
 
-use crate::math::smooth;
+use crate::math::{lerp, smooth};
 use std::collections::HashMap;
 
 /// 絵に写っている素材
@@ -55,13 +55,46 @@ fn clash(a: [f32; 3], b: [f32; 3], ta: [f32; 3], tb: [f32; 3]) -> f32 {
     must * (near * near + 0.5 * flip)
 }
 
+/// 色版 4 枚の色みが、どれだけそろっているか（0〜1）。藍摺りのように、みな同じ色なら 1
+pub fn hitoiro(made: &[[f32; 3]; 16]) -> f32 {
+    // 紙から見た色みの向き。ほとんど付かない版は数えない
+    let to: Vec<(f32, f32)> = [1, 2, 4, 8]
+        .iter()
+        .map(|&s: &usize| (made[s][1] - made[0][1], made[s][2] - made[0][2]))
+        .filter(|d| d.0.hypot(d.1) > 0.012)
+        .map(|d| (d.0 / d.0.hypot(d.1), d.1 / d.0.hypot(d.1)))
+        .collect();
+    let least = to.iter().flat_map(|a| to.iter().map(move |b| a.0 * b.0 + a.1 * b.1)).fold(1.0, f32::min);
+    smooth(0.6, 0.85, least)
+}
+
+/// 版の組み合わせで出せる色のうち、明るさが l の所の色みを、前後の 2 つから求める
+fn iromi(made: &[[f32; 3]; 16], l: f32) -> [f32; 3] {
+    let mut m = *made;
+    m.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let k = m.partition_point(|c| c[0] < l).clamp(1, 15);
+    let (a, b) = (m[k - 1], m[k]);
+    let t = ((l - a[0]) / (b[0] - a[0]).max(1e-6)).clamp(0.0, 1.0);
+    [l, lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
+}
+
 /// 素材ごとの [もとの色を引き上げたもの, 版の組み合わせ]。
 /// border は、となり合う素材の番号（小さい方が先）と、境目の長さ（mm）。k は強さで、0 なら 1 つずつ近い色を選ぶ
 pub fn assign(mats: &[Iro], border: &HashMap<(u32, u32), f32>, table: &[[f32; 3]; 16], k: f32) -> Vec<([f32; 3], u32)> {
     let want = lift(mats, k);
     let made = table.map(lab);
+    // 1 色の濃淡で摺るときは、色みを比べても意味がない。同じ明るさの、その絵具の色に置き換えて、明るさだけで選ぶ。
+    // そのまま比べると、茶色や朱はどの藍とも色相が違うので、何も摺らない紙の白になってしまう
+    let one = hitoiro(&made) * k.min(1.0);
+    let goal: Vec<[f32; 3]> = want
+        .iter()
+        .map(|&c| {
+            let t = iromi(&made, c[0]);
+            [c[0], lerp(c[1], t[1], one), lerp(c[2], t[2], one)]
+        })
+        .collect();
     let own = |m: usize, s: u32| {
-        let (c, t) = (want[m], made[s as usize]);
+        let (c, t) = (goal[m], made[s as usize]);
         let (cc, ct) = (c[1].hypot(c[2]), t[1].hypot(t[2]));
         // くすんだ色の物に、派手な色を付けない。茶色が桃色になるような、色相のずれも避ける
         let over = (ct - cc - 0.03).max(0.0);
@@ -127,12 +160,36 @@ pub fn assign(mats: &[Iro], border: &HashMap<(u32, u32), f32>, table: &[[f32; 3]
             }
         }
     }
-    want.into_iter().zip(set).collect()
+    goal.into_iter().zip(set).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brown_gets_ink_when_every_plate_is_blue() {
+        // 藍 1 色を、濃さを変えて重ねる
+        let paper = [0.90f32, 0.87, 0.77];
+        let blue = |n: f32| [paper[0] * (-1.9 * n).exp(), paper[1] * (-0.9 * n).exp(), paper[2] * (-0.35 * n).exp()];
+        let on = |s: usize| [0.55f32, 0.22, 0.28, 2.1].iter().enumerate().filter(|(p, _)| s >> p & 1 == 1).map(|x| x.1).sum::<f32>();
+        let mut table: [[f32; 3]; 16] = std::array::from_fn(|s| blue(on(s)));
+        let m = |rgb| Iro { rgb, area: 1000.0, fixed: None };
+        let (brown, red, white) = ([0.16, 0.08, 0.05], [0.55, 0.08, 0.04], [0.90, 0.88, 0.85]);
+        let of = |table: &[[f32; 3]; 16], c| assign(&[m(c)], &HashMap::new(), table, 1.0)[0].1;
+        for c in [brown, red] {
+            // 素材と近い明るさの藍になる
+            let (s, want) = (of(&table, c), lift(&[m(c)], 1.0)[0][0]);
+            assert_ne!(s, 0);
+            assert!((lab(table[s as usize])[0] - want).abs() < 0.12);
+        }
+        assert_eq!(of(&table, white), 0);
+        assert_eq!(hitoiro(&table.map(lab)), 1.0);
+        // 朱の版が 1 枚でもあれば、色みで選ぶ
+        table[2] = [0.70, 0.15, 0.06];
+        assert_eq!(hitoiro(&table.map(lab)), 0.0);
+        assert_eq!(of(&table, red), 2);
+    }
 
     #[test]
     fn neighbors_become_distinct_but_twins_stay() {

@@ -2,7 +2,7 @@
 //! 色版の組み合わせは、素材の色にいちばん近く摺れるものを 16 通りから選ぶ。陰は、さらに版を重ねて付ける。
 
 use crate::carve::*;
-use crate::haishoku::{assign, gap2, lab, Iro};
+use crate::haishoku::{assign, gap2, hitoiro, lab, Iro};
 use crate::ink::*;
 use crate::math::*;
 use crate::scene::Stroke;
@@ -563,13 +563,25 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         }
     }
     let iros: Vec<Iro> = mats.iter().zip(&area).map(|(m, &area)| Iro { rgb: m.rgb, area, fixed: m.plates }).collect();
+    // 1 色の濃淡で摺るときは、陰だけが形を見せる頼りになる。いちばん近い版が明るい所と同じなら、次に近い、暗い版を使う
+    let one = iro > 0.0 && hitoiro(&table.map(lab)) > 0.5;
+    let kasane = |c: [f32; 3], a: u32| {
+        let s = nearest(c, &table, a);
+        let l = |s: u32| lab(table[s as usize])[0];
+        if !one || l(s) < l(a) - 0.04 {
+            return s;
+        }
+        // 離れすぎた暗さなら、付けない
+        let dark = (0..16u32).filter(|&s| s & a == a && l(s) < l(a) - 0.04 && l(s) > c[0] - 0.2);
+        dark.min_by(|&x, &y| (l(x) - c[0]).abs().total_cmp(&(l(y) - c[0]).abs())).unwrap_or(s)
+    };
     let mut set: Vec<[u32; 2]> = assign(&iros, &border, &table, iro)
         .into_iter()
         .zip(&mats)
         .map(|((c, a), m)| {
             // 陰は、明るい所の版に別の版を重ねたもの。Oklab では、線形で 0.45 倍が 0.766 倍になる
             let base = if m.plates.is_some() { lab(table[a as usize]) } else { c };
-            [a, if m.shade { nearest(base.map(|v| v * 0.45f32.cbrt()), &table, a) } else { a }]
+            [a, if m.shade { kasane(base.map(|v| v * 0.45f32.cbrt()), a) } else { a }]
         })
         .collect();
     let bin: Vec<f32> = lit.iter().map(|&l| (l < 0.05) as u8 as f32).collect();
