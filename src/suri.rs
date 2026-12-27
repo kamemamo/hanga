@@ -15,10 +15,21 @@ pub struct Touch {
     pub zure: f32,
     /// 摺る力のむら（0〜1）
     pub mura: f32,
+    /// 何枚目の紙か（1 から）と、1 枚ごとの違いの強さ（0 なら、どの紙も 1 枚目と同じ手つき）
+    pub mai: u32,
+    pub chigai: f32,
 }
 impl Touch {
-    pub const ON: Touch = Touch { grain: 1.0, baren: 1.0, paper: 1.0, zure: 1.0, mura: 0.0 };
-    pub const OFF: Touch = Touch { grain: 0.0, baren: 0.0, paper: 0.0, zure: 0.0, mura: 0.0 };
+    /// この紙だけの偏り（−1〜1）。1 枚目は 0 で、そこからのばらつきとして数える
+    fn kuse(&self, k: u32) -> f32 {
+        if self.mai <= 1 { 0.0 } else { self.chigai * (hash(self.mai as i32, k as i32, 500) * 2.0 - 1.0) }
+    }
+    /// 紙や手つきの模様を、この紙ではどこから取るか（mm）
+    fn doko(&self, k: u32) -> (f32, f32) {
+        if self.mai <= 1 || self.chigai <= 0.0 { (0.0, 0.0) } else { (hash(self.mai as i32, k as i32, 501) * 900.0, hash(self.mai as i32, k as i32, 502) * 900.0) }
+    }
+    pub const ON: Touch = Touch { grain: 1.0, baren: 1.0, paper: 1.0, zure: 1.0, mura: 0.0, mai: 1, chigai: 0.0 };
+    pub const OFF: Touch = Touch { grain: 0.0, baren: 0.0, paper: 0.0, zure: 0.0, mura: 0.0, mai: 1, chigai: 0.0 };
 }
 
 pub struct Recipe {
@@ -53,10 +64,11 @@ impl Sheet {
         let (w, h) = (v.w + 2 * m, v.h + 2 * m);
         let base = washi();
         let ppm = v.ppm;
+        let kami = t.doko(0);
         let spec = (0..w * h)
             .into_par_iter()
             .map(|i| {
-                let (x, y) = ((i % w) as f32 / ppm, (i / w) as f32 / ppm);
+                let (x, y) = ((i % w) as f32 / ppm + kami.0, (i / w) as f32 / ppm + kami.1);
                 let f = 1.0 - t.paper * (0.035 * (1.0 - fiber(x, y)) + 0.03 * (fbm(x * 0.03, y * 0.03, 71, 3) - 0.3));
                 base.map(|b| b * f)
             })
@@ -69,7 +81,8 @@ impl Sheet {
         let (w, ppm) = (self.w, self.ppm);
         let m = (self.margin * ppm) as usize as f32;
         // 版ずれ: 見当に紙を当てるたびの、わずかなずれと回り
-        let j = |k: u32| (hash(p as i32, k as i32, 91) - 0.5) * 2.0 * t.zure;
+        let no = 10 * (p as u32 + 1);
+        let j = |k: u32| ((hash(p as i32, k as i32, 91) - 0.5) * 2.0 + 0.8 * t.kuse(no + k)) * t.zure;
         let (dx, dy, rot) = (j(1) * 0.22 * ppm, j(2) * 0.22 * ppm, j(3) * 0.0006);
         let (cx, cy) = (v.w as f32 / 2.0, v.h as f32 / 2.0);
         // 縁だまり: 彫り残した所の縁に絵具が寄る
@@ -81,6 +94,12 @@ impl Sheet {
             lerp(lerp(s(fx, fy), s(fx + 1.0, fy), x - fx), lerp(s(fx, fy + 1.0), s(fx + 1.0, fy + 1.0), x - fx), y - fy)
         };
         let hajiki = self.hajiki;
+        // 1 枚ごとの手つき: 刷毛で置く絵具の量、摺る力、ぼかしの幅、ばれんの運び、紙の目
+        let line = p == KEY;
+        let ryo = 1.0 + if line { 0.06 } else { 0.13 } * t.kuse(no + 4);
+        let force = force * (1.0 + if line { 0.08 } else { 0.16 } * t.kuse(no + 5));
+        let haba = (0.30 * t.kuse(no + 6)).exp();
+        let (te, kami) = (t.doko(no), t.doko(0));
         self.spec.par_iter_mut().zip(self.sumi.par_iter_mut()).enumerate().for_each(|(i, (r, sumi))| {
             let (px, py) = ((i % w) as f32 + 0.5 - m, (i / w) as f32 + 0.5 - m);
             let (ux, uy) = (px - cx, py - cy);
@@ -91,21 +110,24 @@ impl Sheet {
             }
             let (mx, my) = (px / ppm, py / ppm);
             let mut q = get(&b.ink, x, y);
-            let line = p == KEY;
+            if haba != 1.0 && q > 0.0 && q < 1.0 {
+                q = q.powf(haba);
+            }
+            q *= ryo;
             // 木目は版木に付いているので、版と一緒にずれる
             // 力の強弱: 手の届き方で、ゆっくり変わる
-            let fc = if t.mura > 0.0 { force * (1.0 + t.mura * 1.5 * (fbm(mx * 0.016, my * 0.016, 200 + p as u32, 2) - 0.5)).max(0.0) } else { force };
+            let fc = if t.mura > 0.0 { force * (1.0 + t.mura * 1.5 * (fbm((mx + te.0) * 0.016, (my + te.1) * 0.016, 200 + p as u32, 2) - 0.5)).max(0.0) } else { force };
             q *= transfer(fc);
             let (weak, strong) = ((1.0 - fc).clamp(0.0, 1.0), (fc - 1.0).clamp(0.0, 1.0));
             let g = mokume(x / ppm, y / ppm, p as u32);
             // 弱いと版木の硬い筋だけが当たって木目が立ち、強いと紙が隅まで届いて目立たなくなる
             q *= (1.0 + t.grain * if line { 0.10 } else { 0.42 } * (1.0 + 1.1 * weak - 0.45 * strong) * (g - 0.55)).max(0.0);
             // 強くこすると、ばれんの筋が残る
-            q *= 1.0 + t.baren * if line { 0.05 } else { 0.16 } * (1.0 - 0.6 * weak + 1.5 * strong) * (baren(mx, my, p as u32) - 0.5);
-            let f = fiber(mx, my);
+            q *= 1.0 + t.baren * if line { 0.05 } else { 0.16 } * (1.0 - 0.6 * weak + 1.5 * strong) * (baren(mx + te.0, my + te.1, p as u32) - 0.5);
+            let f = fiber(mx + kami.0, my + kami.1);
             q *= 1.0 + t.paper * 0.30 * (f - 0.5);
             // ごま: 紙のくぼみには絵具が届かない。力が弱いほど、紙の山だけに付く
-            let goma = smooth(0.18 + 0.36 * weak - 0.15 * strong, 0.42 + 0.36 * weak - 0.15 * strong, noise(mx * 5.5, my * 5.5, 300 + p as u32) + 0.35 * f);
+            let goma = smooth(0.18 + 0.36 * weak - 0.15 * strong, 0.42 + 0.36 * weak - 0.15 * strong, noise((mx + kami.0) * 5.5, (my + kami.1) * 5.5, 300 + p as u32) + 0.35 * f);
             q *= lerp(1.0, goma, (t.paper * (0.35 + 0.60 * weak - 0.20 * strong)).min(1.0));
             if !line {
                 q *= 1.0 + 0.16 * (1.0 + 1.5 * strong) * t.baren * smooth(0.95, 0.55, get(&soft, x, y));
@@ -175,4 +197,32 @@ fn fiber(x: f32, y: f32) -> f32 {
     let a = fbm(x * 1.1 + 2.0 * noise(x * 0.2, y * 0.2, 101), y * 6.0, 103, 2);
     let b = fbm(x * 5.0, y * 1.3 + 2.0 * noise(x * 0.2, y * 0.2, 102), 104, 2);
     0.5 * a + 0.5 * b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn suru(mai: u32, chigai: f32) -> Vec<f32> {
+        let v = View::blank(60.0, 40.0, 5.0);
+        let n = v.w * v.h;
+        let b = Block { cut: vec![1.0; n], ink: (0..n).map(|i| (i / v.w) as f32 / v.h as f32).collect() };
+        let t = Touch { mura: 0.3, mai, chigai, ..Touch::ON };
+        let mut s = Sheet::new(&v, t, 2.0);
+        s.print(&v, &b, USU, &ai(1.0), 1.0, t);
+        s.linear().iter().map(|c| c[0]).collect()
+    }
+
+    #[test]
+    fn every_sheet_differs_a_little_but_the_same_number_is_the_same_sheet() {
+        let gap = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len() as f32;
+        let first = suru(1, 0.0);
+        assert_eq!(first, suru(1, 1.0));
+        assert_eq!(first, suru(7, 0.0));
+        assert_eq!(suru(7, 1.0), suru(7, 1.0));
+        for (a, b) in [(1, 2), (2, 3), (7, 8)] {
+            let g = gap(&suru(a, 1.0), &suru(b, 1.0));
+            assert!(g > 0.002 && g < 0.10, "{a} と {b}: {g}");
+        }
+    }
 }

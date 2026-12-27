@@ -111,6 +111,7 @@ class HangaScene(bpy.types.PropertyGroup):
     force4: FloatProperty(name="力", description=FORCE, default=1.0, min=0.05, max=2.0)
     mura: FloatProperty(name="力の強弱", description="1 枚の版の中で、摺る力がゆっくり変わる大きさ", default=0.3, min=0.0, max=1.0)
     maisu: IntProperty(name="何枚目の摺り", description="同じ版木で何枚目に摺った絵か。1 は彫りたての初摺り。増えるほど細い線が欠け、線が太り、面がかすれ、版ずれも増える", default=1, min=1, max=10000)
+    chigai: FloatProperty(name="1 枚ごとの違い", description="枚数を変えたときの、版ずれ・絵具の量・力加減・ばれんの跡・ぼかしの幅・紙の目のばらつき。0 なら、どの紙も 1 枚目と同じ手つきで摺る", default=1.0, min=0.0, max=2.0)
     sky: EnumProperty(
         name="空",
         items=[
@@ -483,7 +484,7 @@ def conditions(hs, size, margin, flags, vm, persp, proj, near, view, sun, lights
     out += struct.pack("<7f", near, *view[:3, 2], *light)
     kage = {"AUTO": 1 if sun is not None else 0, "ON": 2, "OFF": 0}[hs.kage]
     out += struct.pack("<2I", SKY_NO[hs.sky], kage)
-    out += struct.pack("<21f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.maisu, hs.line, hs.crease, hs.yokuyo, hs.hoso, hs.iro, hs.boka, hs.sen, hs.kasumi, hs.kasumi_futosa, hs.kasumi_oku, hs.kasumi_katachi, hs.enkin, *view[:3, 0])
+    out += struct.pack("<22f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.maisu, hs.chigai, hs.line, hs.crease, hs.yokuyo, hs.hoso, hs.iro, hs.boka, hs.sen, hs.kasumi, hs.kasumi_futosa, hs.kasumi_oku, hs.kasumi_katachi, hs.enkin, *view[:3, 0])
     shiro = hs.sakufu == "SHIRO"
     out += struct.pack("<I19f", shiro, hs.haba, hs.kuro, hs.kage_akarusa, hs.kyojaku, hs.arasa, hs.taihi, hs.suji, *view[:3].ravel()) + light_bytes(view, lights if shiro else [])
     for i in range(5):
@@ -964,6 +965,7 @@ class HANGA_PT_suri(Panel, bpy.types.Panel):
             r.prop(h, "force0", slider=True)
             c.prop(h, "mura", slider=True)
             c.prop(h, "maisu")
+            c.prop(h, "chigai", slider=True)
             return
         c.prop(h, "recipe")
         c.prop(h, "sky")
@@ -976,6 +978,7 @@ class HANGA_PT_suri(Panel, bpy.types.Panel):
             r.prop(h, f"force{i}", slider=True)
         c.prop(h, "mura", slider=True)
         c.prop(h, "maisu")
+        c.prop(h, "chigai", slider=True)
 
 
 class HANGA_PT_hori(Panel, bpy.types.Panel):

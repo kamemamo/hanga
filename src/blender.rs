@@ -332,11 +332,11 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let sky = r.u()?;
     // 落ちる影: 0 なし、1 絵の大半が影になるときはやめる、2 いつも
     let kage = r.u()?;
-    let [grain, baren, kami, zure, mura, maisu] = r.fs()?;
+    let [grain, baren, kami, zure, mura, maisu, chigai] = r.fs()?;
     // 版木の減り。見当も甘くなるので、版ずれも増える
     let itami = crate::heri::itami(maisu);
     let zure = zure * (1.0 + 1.2 * itami);
-    let touch = Touch { grain, baren, paper: kami, zure, mura };
+    let touch = Touch { grain, baren, paper: kami, zure, mura, mai: maisu as u32, chigai };
     let [line, crease, power, hoso, iro, boka, sen] = r.fs()?;
     // すやり霞: 段の数（0 なら出さない）、太さ、最初の帯を立てる奥行き（0 なら自動）、形の番号
     let [dan, futosa, oku, tane] = r.fs()?;
