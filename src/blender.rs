@@ -339,9 +339,10 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let [dan, futosa, oku, tane] = r.fs()?;
     // 浮世絵の遠近の強さと、場面の東の向き
     let [enkin, ex, ey, ez] = r.fs()?;
-    // 作風: 0 錦絵、1 白黒の木版。続けて、丸刀の幅、黒の量、影の中の明るさ、強弱、手前の荒さ、光の並び
+    // 作風: 0 錦絵、1 白黒の木版。続けて、丸刀の幅、黒の量、影の中の明るさ、強弱、手前の荒さ、明暗の対比、ワールドからカメラへの行列、光の並び
     let shiro = r.u()? == 1;
-    let [haba, kuro, kage_no, kyojaku, arasa] = r.fs()?;
+    let [haba, kuro, kage_no, kyojaku, arasa, taihi] = r.fs()?;
+    let world: [f32; 12] = r.fs()?;
     let mut hikari = vec![];
     for _ in 0..r.u()? {
         let kind = r.u()?;
@@ -750,7 +751,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             hikari.push(Hikari { kind: 1, p: light, n: -light, e: 1.0, r: 0.01, cos: (0.0, 0.0) });
         }
         let zai: Vec<Zai> = mats.iter().map(|m| Zai { rgb: m.rgb, thin: m.sukeru != 0, line: m.line, hikaru: m.hikaru, katana: m.katana }).collect();
-        let set = Set { haba, kuro, kyojaku, enkin: arasa, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up };
+        let set = Set { haba, kuro, kyojaku, taihi, view: world, enkin: arasa, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up };
         let cut = hori(&v, men, &key, |k| k >= OBJ && k < KASUMI, ki, inn, &zai, &hikari, &bar, &strokes, &set);
         let block = [Block { ink: vec![1.0; w * h], cut }];
         if let Some(d) = dir {

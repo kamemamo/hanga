@@ -210,6 +210,10 @@ pub struct Set {
     pub kuro: f32,
     /// 強弱: 広い面に、彫り残しの黒と、さらった白のまとまりを作る強さ
     pub kyojaku: f32,
+    /// 明暗の対比: 暗い物の後ろを白く、明るい物の後ろを黒くする強さ
+    pub taihi: f32,
+    /// ワールドからカメラの座標への行列（3 行）。強弱を、場面の中の場所に付けるのに使う
+    pub view: [f32; 12],
     /// 手前を荒く、奥を細かく彫る強さ
     pub enkin: f32,
     /// 影の中の明るさ
@@ -230,6 +234,45 @@ const KURO: f32 = 0.12;
 const SHIRO: f32 = 0.90;
 /// これより暗い所は彫らない
 const DARK: f32 = 0.07;
+
+/// 空間の中のむら（0〜1）
+fn mura(p: V3, seed: u32) -> f32 {
+    let z = p.z.floor();
+    let t = p.z - z;
+    let at = |k: f32| noise(p.x, p.y, seed.wrapping_add(((z + k) as i32 as u32).wrapping_mul(0x9e37)));
+    lerp(at(0.0), at(1.0), t * t * (3.0 - 2.0 * t))
+}
+
+/// 画素の数が least 以下の、離れ小島の黒を取る。彫るときに欠けてしまう大きさ。hold にかかる所は残す
+fn drop_specks(c: &mut [f32], w: usize, hold: &[f32], least: usize) {
+    let mut seen = vec![false; c.len()];
+    let (mut stack, mut isle) = (vec![], vec![]);
+    for i in 0..c.len() {
+        if seen[i] || c[i] < 0.35 {
+            continue;
+        }
+        seen[i] = true;
+        stack.push(i);
+        isle.clear();
+        let mut keep = false;
+        while let Some(i) = stack.pop() {
+            keep |= hold[i] > 0.0;
+            if isle.len() <= least {
+                isle.push(i);
+            }
+            let x = i % w;
+            for (ok, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (i >= w, i.wrapping_sub(w)), (i + w < c.len(), i + w)] {
+                if ok && !seen[j] && c[j] >= 0.35 {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        if !keep && isle.len() <= least {
+            isle.iter().for_each(|&i| c[i] = 0.0);
+        }
+    }
+}
 
 /// 明るさの割合 x に、いくつの累乗を掛ければ、平均の明るさが want になるか
 fn gamma(x: &[f32], want: f32) -> f32 {
@@ -280,6 +323,11 @@ pub fn hori(
     let (gw, gh) = (w.div_ceil(step), h.div_ceil(step));
     let mid = |g: usize| (g / gw * step + step / 2).min(h - 1) * w + (g % gw * step + step / 2).min(w - 1);
 
+    let a = &set.view;
+    let world = |p: V3, o: f32| {
+        let q = v3(p.x - a[3] * o, p.y - a[7] * o, p.z - a[11] * o);
+        v3(a[0] * q.x + a[4] * q.y + a[8] * q.z, a[1] * q.x + a[5] * q.y + a[9] * q.z, a[2] * q.x + a[6] * q.y + a[10] * q.z)
+    };
     // 升目ごとに、届く光・空の開け具合・紙の上の刀の向き・区切り
     struct Masu {
         hi: f32,
@@ -289,6 +337,10 @@ pub fn hori(
         part: u32,
         katana: usize,
         dist: f32,
+        /// ワールドでの位置と刀の向き、むらを付けるか
+        p: V3,
+        q: V3,
+        flat: bool,
     }
     let masu: Vec<Masu> = (0..gw * gh)
         .into_par_iter()
@@ -300,7 +352,7 @@ pub fn hori(
                 // 空: 横にたなびく
                 let a = (fbm(x * 0.012 + 0.5, y * 0.05, 31, 3) - fbm(x * 0.012 - 0.5, y * 0.05, 31, 3)) * 0.5;
                 let l = 1f32.hypot(a);
-                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d: (1.0 / l, a / l), part: if part < KASUMI { KASUMI } else { part }, katana: 2, dist: 0.0 };
+                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d: (1.0 / l, a / l), part: if part < KASUMI { KASUMI } else { part }, katana: 2, dist: 0.0, p: V3::default(), q: V3::default(), flat: false };
             };
             let z = &zai[m.mat as usize];
             let eye = if v.cam.persp { m.p.unit() } else { v3(0.0, 1.0, 0.0) };
@@ -376,7 +428,7 @@ pub fn hori(
             let c_ = &v.cam;
             let s = if c_.persp { (c_.fx * (d.x * m.p.y - m.p.x * d.y), -c_.fy * (d.z * m.p.y - (m.p.z - c_.eye) * d.y)) } else { (c_.fx * d.x, -c_.fy * d.z) };
             let l = s.0.hypot(s.1).max(1e-9);
-            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: (s.0 / l, s.1 / l), part, katana, dist: v.dist(i) }
+            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: (s.0 / l, s.1 / l), part, katana, dist: v.dist(i), p: world(m.p, 1.0), q: world(d, 0.0), flat: !z.thin && z.hikaru <= 0.0 && !fine(part) }
         })
         .collect();
 
@@ -415,6 +467,7 @@ pub fn hori(
         })
         .collect();
     let mut tone = tone;
+    let half = rank(masu.iter().filter(|m| m.part < KASUMI).map(|m| m.dist).collect(), 0.5).max(1e-6);
     // 広い面には、彫り残しとさらいのまとまりを作る。刀の流れに沿って伸びた形にする
     if set.kyojaku > 0.0 {
         let mut area: std::collections::HashMap<u32, f32> = Default::default();
@@ -423,16 +476,21 @@ pub fn hori(
         }
         tone.par_iter_mut().enumerate().for_each(|(k, t)| {
             let m = &masu[k];
-            if m.part >= KASUMI || *t <= 0.0 {
+            if m.part >= KASUMI || !m.flat || *t <= 0.0 {
                 return;
             }
-            let i = mid(k);
-            let (x, y) = ((i % w) as f32 / ppm, (i / w) as f32 / ppm);
-            // 刀の流れに沿って何点か見て、その平均をとる
-            let n = (-3..=3).map(|j| fbm((x + m.d.0 * j as f32 * 4.0) * 0.055, (y + m.d.1 * j as f32 * 4.0) * 0.055, 131, 2)).sum::<f32>() / 7.0;
+            // 場面の中の場所に付ける。紙の上でおよそ 22 mm の大きさを、2 倍ごとの段で選んで混ぜる。奥ほど細かい
+            let one = if v.cam.persp { m.dist.max(1e-6) / v.cam.fx } else { 1.0 / v.cam.fx } * ppm;
+            let e = (one * 22.0 * if v.cam.persp { (half / m.dist.max(1e-6)).sqrt().clamp(0.5, 1.6) } else { 1.0 }).max(1e-9).log2();
+            let n = |e: f32| {
+                let k = (-e).exp2();
+                // 刀の流れに沿って何点か見て、その平均をとる
+                (-2..=2).map(|j| m.p * k + m.q * (j as f32 * 0.28)).map(|p| mura(p, 131) * 0.68 + mura(p * 2.03, 148) * 0.32).sum::<f32>() / 5.0
+            };
+            let n = lerp(n(e.floor()), n(e.floor() + 1.0), smooth(0.2, 0.8, e - e.floor()));
             let big = smooth(600.0, 5000.0, area[&m.part]);
             // 中くらいの明るさの所ほど大きく動かす。真っ黒と真っ白は動かさない
-            *t = (*t + set.kyojaku * big * (n - 0.375) * 3.4 * 4.0 * *t * (1.0 - *t)).clamp(0.0, 1.0);
+            *t = (*t + set.kyojaku * big * (n - 0.5) * 3.4 * 4.0 * *t * (1.0 - *t)).clamp(0.0, 1.0);
         });
     }
     // すっかり黒くなった大きな物も、光を受けていれば、いちばん明るい所だけを細く彫って、丸みを見せる
@@ -459,16 +517,69 @@ pub fn hori(
             (p >= 0 && q >= 0 && p < gw as i32 && q < gh as i32).then(|| ((a as f32).hypot(b as f32), q as usize * gw + p as usize))
         })
     };
-    let tone: Vec<f32> = (0..gw * gh)
-        .into_par_iter()
-        .map(|g| {
-            let (s, n) = near(g, if set.draft { 1 } else { 2 }).filter(|&(_, j)| masu[j].part == masu[g].part).fold((0.0, 0.0), |s, (_, j)| (s.0 + tone[j], s.1 + 1.0));
-            s / n
-        })
-        .collect();
+    let blur_in = |a: &[f32]| -> Vec<f32> {
+        (0..gw * gh)
+            .into_par_iter()
+            .map(|g| {
+                let (s, n) = near(g, if set.draft { 1 } else { 2 }).filter(|&(_, j)| masu[j].part == masu[g].part).fold((0.0, 0.0), |s, (_, j)| (s.0 + a[j], s.1 + 1.0));
+                s / n
+            })
+            .collect()
+    };
+    let tone = blur_in(&tone);
+    let large: std::collections::HashSet<u32> = parts.iter().filter(|(_, a)| a.len() > least / 2).map(|(&p, _)| p).collect();
     // 手前の物のすぐ後ろは暗く残して、輪郭線なしで前後を分ける
     let r = (2.2 * ppm / step as f32).max(1.0);
     let inv: Vec<f32> = (0..gw * gh).map(|g| if v.cam.persp { v.inv[mid(g)] } else { 1.0 / v.dist(mid(g)).max(1e-3) }).collect();
+    // 明暗の対比: 暗い物の後ろは広く明るく、明るい物の後ろは広く暗くして、形を立てる
+    let tone: Vec<f32> = if set.taihi > 0.0 {
+        let reach = 20.0 * ppm / step as f32;
+        let fan: Vec<(f32, i32, i32)> = (0..32 * 12)
+            .map(|k| {
+                let (a, l) = ((k % 32) as f32 / 32.0 * std::f32::consts::TAU + (k / 32) as f32 * 0.13, (((k / 32) as f32 + 1.0) / 12.0).powf(1.4));
+                (l, (a.cos() * l * reach).round() as i32, (a.sin() * l * reach).round() as i32)
+            })
+            .collect();
+        let shift: Vec<f32> = (0..gw * gh)
+            .into_par_iter()
+            .map(|g| {
+                let me = &masu[g];
+                // 真っ黒な夜空と、さらった空と霞、葉のような細かい物は、そのまま
+                if me.part == KASUMI || me.part == SORA && matches!(set.sky, 0 | 3) || me.part < KASUMI && fine(me.part) || me.part < KASUMI && !me.flat {
+                    return 0.0;
+                }
+                let back = if me.part == SORA { 0.0 } else { inv[g] };
+                let (x, y) = ((g % gw) as i32, (g / gw) as i32);
+                let (mut s, mut n, mut top, mut all) = (0.0, 0.0, 0.0f32, 0.0);
+                for &(l, a, b) in &fan {
+                    all += (1.0 - l).max(0.05).powi(2);
+                    let (p, q) = (x + a, y + b);
+                    if p < 0 || q < 0 || p >= gw as i32 || q >= gh as i32 {
+                        continue;
+                    }
+                    let j = q as usize * gw + p as usize;
+                    if masu[j].part != me.part && inv[j] > back * 1.25 + 1e-9 && large.contains(&masu[j].part) {
+                        let k = (1.0 - l).max(0.05).powi(2);
+                        (s, n, top) = (s + k * tone[j], n + k, top.max(1.0 - l));
+                    }
+                }
+                if n == 0.0 {
+                    return 0.0;
+                }
+                let (of, t) = (s / n, tone[g]);
+                let k = set.taihi * smooth(0.0, 1.0, top) * smooth(0.02, 0.22, n / all);
+                // 後ろを、手前と逆の明るさへ寄せる
+                k * if of < 0.35 { (0.55 + 0.4 * t - t).max(0.0) * smooth(0.35, 0.12, of) * smooth(0.04, 0.22, t) } else { (0.16 - t).min(0.0) * 0.75 * smooth(0.35, 0.65, of) }
+            })
+            .collect();
+        blur_in(&shift)
+            .iter()
+            .zip(&tone)
+            .map(|(d, t)| (t + d).clamp(0.0, 1.0))
+            .collect()
+    } else {
+        tone
+    };
     let tone: Vec<f32> = (0..gw * gh)
         .into_par_iter()
         .map(|g| {
@@ -479,7 +590,8 @@ pub fn hori(
             let back = if me == SORA { 0.0 } else { inv[g] };
             let d = near(g, r as i32)
                 .filter(|&(_, j)| masu[j].part != me && masu[j].part < KASUMI && inv[j] > back * 1.25 + 1e-9)
-                .fold(1.0f32, |d, (l, _)| d.min(l / r));
+                // 暗い物の後ろが明るければ、縁を残さなくても前後が分かれる
+                .fold(1.0f32, |d, (l, j)| d.min((l / r).max(set.taihi.min(1.0) * smooth(0.25, 0.05, tone[j]) * smooth(0.08, 0.3, tone[g]))));
             // 明るい空では、境だけを細く残す
             tone[g] * smooth(0.15, 1.0, if me == SORA && set.sky == 2 { (d * 2.5).min(1.0) } else { d })
         })
@@ -489,7 +601,6 @@ pub fn hori(
     let blank = |p: u32| p == KASUMI || p == SORA && set.sky == 0;
     // 彫り跡。升目に入れて、ほかの彫り跡に近すぎないかを調べる
     // 手前の物は荒く、奥の物は細かく彫る
-    let half = rank(masu.iter().filter(|m| m.part < KASUMI).map(|m| m.dist).collect(), 0.5).max(1e-6);
     let size: Vec<f32> = masu
         .iter()
         .map(|m| KATANA[m.katana].gap * if m.part < KASUMI && v.cam.persp { (half / m.dist.max(1e-6)).powf(0.45 * set.enkin).clamp(0.7, 1.7) } else { 1.0 })
@@ -563,7 +674,7 @@ pub fn hori(
                 let u = if flip { 1.0 - u } else { u };
                 let Some(g) = cell_at(line[k].0, line[k].1) else { return 0.0 };
                 let (t, (a, b)) = (tone[g], KATANA[no_].wide);
-                gap(t, g) * lerp(a, b, t.powf(1.3)) * Katana::shape(no_, u) * (0.86 + 0.28 * noise(u * 5.0, id as f32, 66))
+                gap(t, g) * lerp(a, b, t.powf(1.3)) * lerp(1.0, 1.35, smooth(0.86, 1.0, t)) * Katana::shape(no_, u) * (0.86 + 0.28 * noise(u * 5.0, id as f32, 66))
             })
             .collect();
         // 手のゆれ
@@ -597,8 +708,12 @@ pub fn hori(
                 let m = far(i, -dx, -dy).max(far(j, dx, dy));
                 if m > 0.25 {
                     o.0 = 1.0;
-                } else if m > 0.0 {
-                    o.1 = smooth(0.0, 0.10, m) * (0.55 + 0.45 * noise((i % w) as f32 / ppm * 0.12, (i / w) as f32 / ppm * 0.12, 77));
+                } else {
+                    // 光のまったく届かない所でも、前後の離れた物の形は、細い線で示す
+                    let (a, b) = (v.inv[i].min(v.inv[j]), v.inv[i].max(v.inv[j]));
+                    let front = key[if v.inv[i] >= v.inv[j] { i } else { j }];
+                    let shape = if v.cam.persp && b > a * 1.25 && front < KASUMI && !fine(front) { smooth(0.0, 0.4, set.taihi) * 1.25 } else { 0.0 };
+                    o.1 = smooth(0.0, 0.10, m).max(shape) * (0.55 + 0.45 * noise((i % w) as f32 / ppm * 0.12, (i / w) as f32 / ppm * 0.12, 77));
                 }
             }
             o
@@ -656,7 +771,7 @@ pub fn hori(
     }
     // 何も彫らずに、すっかりさらう所
     let bare = key.iter().any(|&k| blank(k)).then(|| blur(&key.iter().map(|&k| blank(k) as u8 as f32).collect::<Vec<_>>(), w, h, 0.17 * ppm));
-    (0..w * h)
+    let mut c: Vec<f32> = (0..w * h)
         .into_par_iter()
         .map(|i| {
             let mut c = 1.0 - white[i] * (1.0 - keep[i]);
@@ -672,7 +787,9 @@ pub fn hori(
             let e = x.min(y).min(w as f32 / ppm - x).min(h as f32 / ppm - y);
             c * smooth(0.0, 0.25, e - 0.7 * fbm(x * 0.25, y * 0.25, 88, 3) + 0.1)
         })
-        .collect()
+        .collect();
+    drop_specks(&mut c, w, &black, (0.16 * ppm * ppm) as usize);
+    c
 }
 
 #[cfg(test)]
@@ -697,6 +814,18 @@ mod tests {
             let one = if one < 0.02 { 0.0 } else { one };
             assert!((all.pass(o, d, 5.0, &thin) - one).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn only_small_black_specks_are_dropped() {
+        // 10×4 の板に、2 画素の粒、線の上の 2 画素の粒、6 画素の島
+        let mut c = vec![0.0; 40];
+        let isle = [6, 7, 8, 16, 17, 18];
+        [0, 1, 30, 31].iter().chain(&isle).for_each(|&i| c[i] = 1.0);
+        let mut hold = vec![0.0; 40];
+        hold[31] = 1.0;
+        drop_specks(&mut c, 10, &hold, 3);
+        assert!(c[0] == 0.0 && c[1] == 0.0 && c[30] == 1.0 && c[31] == 1.0 && isle.iter().all(|&i| c[i] == 1.0));
     }
 
     #[test]
