@@ -332,7 +332,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let sky = r.u()?;
     // 落ちる影: 0 なし、1 絵の大半が影になるときはやめる、2 いつも
     let kage = r.u()?;
-    let [grain, baren, kami, zure, mura, maisu, chigai] = r.fs()?;
+    let [grain, baren, kami, zure, mura, maisu, chigai, furubi] = r.fs()?;
     // 版木の減り。見当も甘くなるので、版ずれも増える
     let itami = crate::heri::itami(maisu);
     let zure = zure * (1.0 + 1.2 * itami);
@@ -346,6 +346,9 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     let shiro = r.u()? == 1;
     let [haba, kuro, kage_no, kyojaku, arasa, taihi, suji] = r.fs()?;
     let world: [f32; 12] = r.fs()?;
+    // 明暗の基準を固定するか、その値
+    let kijun = (r.u()? == 1, r.fs()?);
+    let kijun = kijun.0.then_some(kijun.1);
     let mut hikari = vec![];
     for _ in 0..r.u()? {
         let kind = r.u()?;
@@ -366,6 +369,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         let (auto, mask, line, shade, bokashi, sukeru, horisen) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
         mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen, hikaru: r.f()?, katana: r.u()? });
     }
+    let f12 = geo.is_none();
     let mut own = None;
     let geo = match geo {
         Some(g) => g,
@@ -766,10 +770,14 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             hikari.push(Hikari { kind: 1, p: light, n: -light, e: 1.0, r: 0.01, cos: (0.0, 0.0) });
         }
         let zai: Vec<Zai> = mats.iter().map(|m| Zai { rgb: m.rgb, thin: m.sukeru != 0, line: m.line, hikaru: m.hikaru, katana: m.katana }).collect();
-        let set = Set { haba, kuro, kyojaku, taihi, suji, view: world, enkin: arasa, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up };
-        let cut = hori(&v, men, &key, |k| k >= OBJ && k < KASUMI, ki, inn, &zai, &hikari, &bar, &strokes, &set);
+        let set = Set { haba, kuro, kyojaku, taihi, suji, view: world, enkin: arasa, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up, kijun };
+        let (cut, kijun) = hori(&v, men, &key, |k| k >= OBJ && k < KASUMI, ki, inn, &zai, &hikari, &bar, &strokes, &set);
         let mut block = [Block { ink: vec![1.0; w * h], cut }];
+        if f12 {
+            println!("kijun {}", kijun.map(|k| k.to_string()).join(" "));
+        }
         crate::heri::herasu(&mut block[0], KEY, w, h, ppm, itami);
+        crate::furubi::furubi(&mut block[0], KEY, w, h, ppm, furubi);
         if let Some(d) = dir {
             std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
             crate::save_blocks(d, &v, &block)?;
@@ -802,6 +810,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     }
     for (p, b) in blocks.iter_mut().enumerate() {
         crate::heri::herasu(b, p, w, h, ppm, itami);
+        crate::furubi::furubi(b, p, w, h, ppm, furubi);
     }
     if let Some(d) = dir {
         std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;

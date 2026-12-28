@@ -14,7 +14,7 @@ import time
 import bpy
 import gpu
 import numpy as np
-from bpy.props import BoolProperty, BoolVectorProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, BoolVectorProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
 from gpu_extras.presets import draw_texture_2d
 
 BIN = os.path.join(os.path.dirname(__file__), "bin", "hanga")
@@ -112,6 +112,9 @@ class HangaScene(bpy.types.PropertyGroup):
     mura: FloatProperty(name="力の強弱", description="1 枚の版の中で、摺る力がゆっくり変わる大きさ", default=0.3, min=0.0, max=1.0)
     maisu: IntProperty(name="何枚目の摺り", description="同じ版木で何枚目に摺った絵か。1 は彫りたての初摺り。増えるほど細い線が欠け、線が太り、面がかすれ、版ずれも増える", default=1, min=1, max=10000)
     chigai: FloatProperty(name="1 枚ごとの違い", description="枚数を変えたときの、版ずれ・絵具の量・力加減・ばれんの跡・ぼかしの幅・紙の目のばらつき。0 なら、どの紙も 1 枚目と同じ手つきで摺る", default=1.0, min=0.0, max=2.0)
+    furubi: FloatProperty(name="版木の古び", description="しまっておいた年月による版木の傷み。木目に沿った割れ、虫食い、縁の朽ちが、同じ場所から育つ。摺った枚数による減りとは別。0 なら傷まない", default=0.0, min=0.0, max=1.0)
+    kijun_on: BoolProperty(name="明暗の基準を固定", description="「このコマの明暗にそろえる」で決めた基準で、どのコマも彫る。動いていない所まで彫り直されるのを減らす。固定している間は「黒の量」は効かない", default=False)
+    kijun: FloatVectorProperty(size=6, options={"HIDDEN"})
     sky: EnumProperty(
         name="空",
         items=[
@@ -484,9 +487,9 @@ def conditions(hs, size, margin, flags, vm, persp, proj, near, view, sun, lights
     out += struct.pack("<7f", near, *view[:3, 2], *light)
     kage = {"AUTO": 1 if sun is not None else 0, "ON": 2, "OFF": 0}[hs.kage]
     out += struct.pack("<2I", SKY_NO[hs.sky], kage)
-    out += struct.pack("<22f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.maisu, hs.chigai, hs.line, hs.crease, hs.yokuyo, hs.hoso, hs.iro, hs.boka, hs.sen, hs.kasumi, hs.kasumi_futosa, hs.kasumi_oku, hs.kasumi_katachi, hs.enkin, *view[:3, 0])
+    out += struct.pack("<23f", hs.grain, hs.baren, hs.fiber, hs.zure, hs.mura, hs.maisu, hs.chigai, hs.furubi, hs.line, hs.crease, hs.yokuyo, hs.hoso, hs.iro, hs.boka, hs.sen, hs.kasumi, hs.kasumi_futosa, hs.kasumi_oku, hs.kasumi_katachi, hs.enkin, *view[:3, 0])
     shiro = hs.sakufu == "SHIRO"
-    out += struct.pack("<I19f", shiro, hs.haba, hs.kuro, hs.kage_akarusa, hs.kyojaku, hs.arasa, hs.taihi, hs.suji, *view[:3].ravel()) + light_bytes(view, lights if shiro else [])
+    out += struct.pack("<I19f", shiro, hs.haba, hs.kuro, hs.kage_akarusa, hs.kyojaku, hs.arasa, hs.taihi, hs.suji, *view[:3].ravel()) + struct.pack("<I6f", hs.kijun_on, *hs.kijun) + light_bytes(view, lights if shiro else [])
     for i in range(5):
         out += struct.pack("<I2f", INK_NO[getattr(hs, f"ink{i}")], getattr(hs, f"amount{i}"), getattr(hs, f"force{i}"))
     return out + struct.pack("<I", len(mats)) + b"".join(mats)
@@ -932,6 +935,36 @@ class HANGA_OT_color(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class HANGA_OT_soroeru(bpy.types.Operator):
+    bl_idname = "hanga.soroeru"
+    bl_label = "このコマの明暗にそろえる"
+    bl_description = "アニメのために、今のコマを一度彫って明暗の基準を決め、どのコマでもそれを使う"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        h = context.scene.hanga
+        h.kijun_on = False
+        try:
+            with tempfile.TemporaryDirectory(prefix="hanga_") as d:
+                src, dst = os.path.join(d, "in"), os.path.join(d, "out")
+                export(context.evaluated_depsgraph_get(), *render_size(context.scene), src)
+                ready_bin()
+                p = subprocess.run([BIN, "render", src, dst], capture_output=True, text=True)
+            line = next((l for l in p.stdout.splitlines() if l.startswith("kijun ")), None)
+            if line is None:
+                raise RuntimeError(p.stderr.strip() or "描画プログラムが止まりました")
+        except (RuntimeError, OSError) as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        h.kijun = [float(x) for x in line.split()[1:]]
+        h.kijun_on = True
+        return {"FINISHED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.hanga.sakufu == "SHIRO" and context.scene.camera is not None
+
+
 class Panel:
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
@@ -966,6 +999,7 @@ class HANGA_PT_suri(Panel, bpy.types.Panel):
             c.prop(h, "mura", slider=True)
             c.prop(h, "maisu")
             c.prop(h, "chigai", slider=True)
+            c.prop(h, "furubi", slider=True)
             return
         c.prop(h, "recipe")
         c.prop(h, "sky")
@@ -979,6 +1013,7 @@ class HANGA_PT_suri(Panel, bpy.types.Panel):
         c.prop(h, "mura", slider=True)
         c.prop(h, "maisu")
         c.prop(h, "chigai", slider=True)
+        c.prop(h, "furubi", slider=True)
 
 
 class HANGA_PT_hori(Panel, bpy.types.Panel):
@@ -991,6 +1026,11 @@ class HANGA_PT_hori(Panel, bpy.types.Panel):
         nishikie = ("line", "yokuyo", "hoso", "crease", "iro", "boka", "kage", "sen", "enkin")
         for p in ("haba", "kuro", "kage_akarusa", "taihi", "suji", "kyojaku", "arasa", "line", "hoso", "crease", "enkin") if h.sakufu == "SHIRO" else nishikie:
             c.prop(h, p)
+        if h.sakufu == "SHIRO":
+            col = c.column(align=True)
+            col.operator("hanga.soroeru")
+            if any(h.kijun):
+                col.prop(h, "kijun_on")
         c.prop(h, "kasumi")
         if h.kasumi:
             for p in ("kasumi_futosa", "kasumi_oku", "kasumi_katachi"):
@@ -1059,7 +1099,7 @@ class HANGA_PT_object(Panel, bpy.types.Panel):
             c.prop(h, "fukinuki_takasa")
 
 
-CLASSES = (HangaScene, HangaMaterial, HangaObject, HangaRenderEngine, HANGA_OT_color, HANGA_PT_suri, HANGA_PT_hori, HANGA_PT_kami, HANGA_PT_material, HANGA_PT_object)
+CLASSES = (HangaScene, HangaMaterial, HangaObject, HangaRenderEngine, HANGA_OT_color, HANGA_OT_soroeru, HANGA_PT_suri, HANGA_PT_hori, HANGA_PT_kami, HANGA_PT_material, HANGA_PT_object)
 # Blender の標準のパネルのうち、このエンジンでも意味のあるもの
 SHARED = (
     "RENDER_PT_format", "RENDER_PT_frame_range", "RENDER_PT_output", "RENDER_PT_color_management",

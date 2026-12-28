@@ -5,6 +5,7 @@ mod blender;
 mod carve;
 mod enkin;
 mod fude;
+mod furubi;
 mod haishoku;
 mod heri;
 mod horisen;

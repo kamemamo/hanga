@@ -162,11 +162,16 @@ pub fn srgb8(c: f32) -> u8 {
     (v * 255.0 + 0.5) as u8
 }
 
+/// 木目の筋の、山形の曲がり（mm）。割れも、これに沿って走る
+pub fn yamagata(x: f32, p: u32) -> f32 {
+    0.00035 * (x - 366.0 * hash(p as i32, 2, 48)).powi(2)
+}
+
 /// 版木の木目（0〜1）。年輪の幅は場所で大きく変わり、板目の山形が混じる
 pub fn mokume(x: f32, y: f32, p: u32) -> f32 {
     let y = y + 137.0 * p as f32;
     // 山形の中心を絵の外寄りに置き、そこから離れるほど筋が横へ寝る
-    let bend = 0.00035 * (x - 366.0 * hash(p as i32, 2, 48)).powi(2);
+    let bend = yamagata(x, p);
     let u = (y + bend) * 0.075 + 1.6 * fbm(x * 0.006, y * 0.020, 50 + p, 3) + 0.05 * fbm(x * 0.05, y * 0.3, 60 + p, 2);
     let ring = fbm(0.0, u * 9.0, 40 + p, 3);
     let late = smooth(0.56, 0.70, ring); // 冬目: 硬くて絵具がよく付く細い筋

@@ -225,7 +225,13 @@ pub struct Set {
     /// 板の端を見せるか
     pub frame: bool,
     pub up: V3,
+    /// 明暗の基準。なければ、この絵の中で決める
+    pub kijun: Option<Kijun>,
 }
+
+/// 明暗の基準: 光の基準、空の明るさの基準、光の届く所の割合、白の基準、黒の量に合わせる累乗、まん中の遠さ。
+/// アニメでは、1 コマで決めた値をほかのコマでも使う。コマごとに決めると、動いていない所まで彫り直しになる
+pub type Kijun = [f32; 6];
 
 /// 画素の区切りの番号のうち、特別なもの
 pub const SORA: u32 = u32::MAX;
@@ -356,7 +362,7 @@ pub fn hori(
     bar: &[bool],
     strokes: &[Stroke],
     set: &Set,
-) -> Vec<f32> {
+) -> (Vec<f32>, Kijun) {
     let (w, h, ppm) = (v.w, v.h, v.ppm);
     let up = set.up;
     let thin: Vec<f32> = zai.iter().map(|m| if m.thin { 0.55 } else { 0.0 }).collect();
@@ -514,15 +520,16 @@ pub fn hori(
     let top = if top > 0.0 { top } else { rank(body.iter().map(|m| m.hi).filter(|&e| e > 0.0).collect(), 0.97) };
     let sky = rank(body.iter().map(|m| m.open).collect(), 0.97).max(0.05);
     let lit = body.iter().filter(|m| m.hi > 0.05 * top).count() as f32 / body.len().max(1) as f32;
+    let (top, sky, lit) = set.kijun.map_or((top, sky, lit), |k| (k[0], k[1], k[2]));
     let weak = lerp(1.0, set.kage, smooth(0.02, 0.15, lit));
     let rate = |m: &Masu| {
         let glow = if m.glow > 0.0 { if top > 0.0 { m.glow / top } else { 1.0 } } else { 0.0 };
         glow + weak * m.open / sky + if top > 0.0 { m.hi / top } else { 0.0 }
     };
     let rates: Vec<f32> = body.iter().map(|m| rate(m)).collect();
-    let white = rank(rates.clone(), 0.92).max(1e-9);
+    let white = set.kijun.map_or_else(|| rank(rates.clone(), 0.92).max(1e-9), |k| k[3]);
     let some: Vec<f32> = rates.iter().step_by((rates.len() / 40_000).max(1)).map(|r| r / white).collect();
-    let g = gamma(&some, lerp(0.74, 0.02, set.kuro));
+    let g = set.kijun.map_or_else(|| gamma(&some, lerp(0.74, 0.02, set.kuro)), |k| k[4]);
     let tone: Vec<f32> = masu
         .iter()
         .enumerate()
@@ -561,7 +568,8 @@ pub fn hori(
         })
         .collect();
     let mut tone = tone;
-    let half = rank(masu.iter().filter(|m| m.part < KASUMI).map(|m| m.dist).collect(), 0.5).max(1e-6);
+    let half = set.kijun.map_or_else(|| rank(masu.iter().filter(|m| m.part < KASUMI).map(|m| m.dist).collect(), 0.5).max(1e-6), |k| k[5]);
+    let kijun = [top, sky, lit, white, g, half];
     // 広い面には、彫り残しとさらいのまとまりを作る。刀の流れに沿って伸びた形にする
     if set.kyojaku > 0.0 {
         let mut area: std::collections::HashMap<u32, f32> = Default::default();
@@ -1131,7 +1139,7 @@ pub fn hori(
         })
         .collect();
     drop_specks(&mut c, w, &black, (0.16 * ppm * ppm) as usize);
-    c
+    (c, kijun)
 }
 
 #[cfg(test)]
