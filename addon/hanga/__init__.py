@@ -75,7 +75,7 @@ class HangaScene(bpy.types.PropertyGroup):
     haba: FloatProperty(name="刀の幅 (mm)", description="丸刀の彫り跡の間隔。三角刀と平刀も、これに合わせて変わる。小さいほど細かい絵になる", default=1.15, min=0.5, soft_max=4.0, max=10.0)
     kuro: FloatProperty(name="黒の量", description="彫らずに残す黒の多さ。場面の明るさによらず、絵全体がこの量に近づくように自動で合わせる", default=0.4, min=0.0, max=1.0)
     kage_akarusa: FloatProperty(name="影の中の明るさ", description="光の届かない所を、空の開けた方からの弱い光でどれだけ彫るか。0 なら影は真っ黒", default=0.16, min=0.0, max=1.0)
-    kyojaku: FloatProperty(name="強弱", description="広い面に、彫り残した黒と、さらった白のまとまりを作る強さ。0 なら同じ調子で彫る", default=0.7, min=0.0, max=1.5)
+    kyojaku: FloatProperty(name="強弱", description="広い面に、彫り残した黒と、さらった白のまとまりを作る強さ。屋根や山のように傾いた面では、弱く付ける。0 なら同じ調子で彫る", default=0.7, min=0.0, max=1.5)
     taihi: FloatProperty(name="明暗の対比", description="暗い物の後ろを明るく、明るい物の後ろを暗く彫って、形を立てる強さ", default=0.7, min=0.0, max=1.0)
     suji: FloatProperty(name="光の筋", description="空に見える日や月（自分で光る素材）から、放射状に彫る強さ。空が「紙のまま」では効かない", default=0.7, min=0.0, max=1.0)
     arasa: FloatProperty(name="手前の荒さ", description="手前の物を大きな刀で荒く、奥の物を細かく淡く彫る強さ。0 なら、どこも同じ", default=0.7, min=0.0, max=2.0)
