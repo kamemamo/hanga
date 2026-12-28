@@ -330,6 +330,24 @@ fn circle(p: &[(f32, f32)]) -> (f32, f32, f32) {
     (mx, my, far)
 }
 
+/// 光る物の縁の点（物ごと）から、日や月と見なすもの（中心・半径・強さ）を選ぶ。masu は升目の大きさ。
+/// 花火や星のように、同じくらいの大きさの光がいくつもあるときは、どれも日や月ではない
+fn tsuki(rims: &[Vec<(f32, f32)>], masu: f32, karappo: &dyn Fn(usize, (f32, f32, f32)) -> bool) -> Vec<(f32, f32, f32, f32)> {
+    let maru: Vec<(f32, f32, f32)> = rims
+        .iter()
+        .enumerate()
+        .map(|(k, s)| (k, s, circle(s)))
+        // 縁が 1 つの円に乗らないもの（細長い火の粉）と、離れて散らばる小さな光の集まりを除く
+        .filter(|&(k, _, c)| !karappo(k, c))
+        .filter(|(_, s, c)| s.iter().map(|p| ((p.0 - c.0).hypot(p.1 - c.1) - c.2).abs()).sum::<f32>() / (s.len() as f32) < c.2 * 0.2 + masu * 0.5)
+        .map(|(_, _, c)| c)
+        .collect();
+    let big = maru.iter().fold(0.0f32, |a, c| a.max(c.2));
+    let n = maru.iter().filter(|c| c.2 >= big * 0.5).count() as f32;
+    let all = (2.0 / n).powi(2).min(1.0);
+    maru.into_iter().map(|(x, y, r)| (x, y, r, all * smooth(0.3, 0.5, r / big))).filter(|c| c.3 > 0.2).collect()
+}
+
 /// 明るさの割合 x に、いくつの累乗を掛ければ、平均の明るさが want になるか
 fn gamma(x: &[f32], want: f32) -> f32 {
     let mean = |g: f32| x.iter().map(|&x| level(x, g)).sum::<f32>() / x.len().max(1) as f32;
@@ -389,8 +407,8 @@ pub fn hori(
         let q = v3(p.x - a[3] * o, p.y - a[7] * o, p.z - a[11] * o);
         v3(a[0] * q.x + a[4] * q.y + a[8] * q.z, a[1] * q.x + a[5] * q.y + a[9] * q.z, a[2] * q.x + a[6] * q.y + a[10] * q.z)
     };
-    // 空に見えている、日や月（中心と半径。紙の上の mm）
-    let mut hoshi: Vec<(f32, f32, f32)> = vec![];
+    // 空に見えている、日や月（中心と半径、筋の強さ。紙の上の mm）
+    let mut hoshi: Vec<(f32, f32, f32, f32)> = vec![];
     if set.suji > 0.0 && set.sky != 0 {
         // 光る物ごとに、縁の升目の数と、そのうち空に接する所
         let mut rim: std::collections::BTreeMap<u32, (usize, Vec<(f32, f32)>)> = Default::default();
@@ -411,7 +429,31 @@ pub fn hori(
             }
         }
         // 灯籠の火のように、ほかの物に囲まれた光は数えない
-        hoshi.extend(rim.values().filter(|(n, s)| s.len() >= 6 && s.len() * 3 > *n).map(|(_, s)| circle(s)));
+        let (na, rims): (Vec<u32>, Vec<_>) = rim.into_iter().filter(|(_, (n, s))| s.len() >= 6 && s.len() * 3 > *n).map(|(p, (_, s))| (p, s)).unzip();
+        // 円の中に空が多く見えるなら、1 つの丸い物ではない。木に隠れて分かれた月は、間が空でない
+        let karappo = |k: usize, c: (f32, f32, f32)| {
+            let s = step as f32 / ppm;
+            let mut nokori: std::collections::BTreeSet<usize> = (0..gw * gh).filter(|&g| key[mid(g)] == na[k]).collect();
+            let mut stack: Vec<usize> = nokori.pop_first().into_iter().collect();
+            while let Some(g) = stack.pop() {
+                let (x, y) = ((g % gw) as i32, (g / gw) as i32);
+                for (p, q) in (-1..=1).flat_map(|q| (-1..=1).map(move |p| (x + p, y + q))) {
+                    let j = (q * gw as i32 + p) as usize;
+                    if p >= 0 && q >= 0 && p < gw as i32 && q < gh as i32 && nokori.remove(&j) {
+                        stack.push(j);
+                    }
+                }
+            }
+            let (mut naka, mut sora) = (0, 0);
+            for g in 0..gw * gh {
+                if (((g % gw) as f32 + 0.5) * s - c.0).hypot(((g / gw) as f32 + 0.5) * s - c.1) < c.2 {
+                    (naka, sora) = (naka + 1, sora + (key[mid(g)] == SORA) as usize);
+                }
+            }
+            // ひと続きなら、三日月は残し、曲がった細い光だけを除く
+            sora as f32 > naka as f32 * if nokori.is_empty() { 0.9 } else { 0.33 }
+        };
+        hoshi = tsuki(&rims, step as f32 / ppm, &karappo);
     }
     // 升目ごとに、届く光・空の開け具合・紙の上の刀の向き・区切り
     struct Masu {
@@ -581,21 +623,23 @@ pub fn hori(
                     _ => 0.0,
                 };
                 // 光の筋: 日や月に近いほど明るく、向きごとに濃淡を付ける
-                hoshi.iter().fold(base, |t, &(cx, cy, r)| {
+                hoshi.iter().fold(base, |t, &(cx, cy, r, k)| {
                     let (dx, dy) = (x - cx, y - cy);
                     let l = dx.hypot(dy).max(1e-3);
                     let far = (l - r).max(0.0) / (r * 2.0 + 14.0);
                     let ray = noise(dx / l * 5.5 + 40.0, dy / l * 5.5 + 40.0, 121) * 0.6 + noise(dx / l * 13.0 + 80.0, dy / l * 13.0 + 80.0, 122) * 0.4;
                     let near = (-far * 0.9).exp();
                     if set.sky == 3 {
-                        return (t + set.suji * near * (0.75 + (ray - 0.5) * 2.2 * (-far * 0.35).exp())).clamp(0.0, 1.0);
+                        // 重なる所では、足さずに強いほうを取る
+                        return (set.suji * k * near * (0.75 + (ray - 0.5) * 2.2 * (-far * 0.35).exp())).clamp(t, 1.0);
                     }
                     // 明るい空では、暗い帯を挟まないと筋が見えない。帯は日から離れるほど濃くする
                     let band = lerp(-1.0, 1.0, smooth(0.36, 0.60, ray));
                     let mid = lerp(t, t.min(0.60), set.suji.min(1.0));
-                    let t = mid + set.suji * (near * 0.50 + band * 0.46 * smooth(0.0, 0.5, far) * (-far * 0.12).exp());
+                    let u = mid + set.suji * (near * 0.50 + band * 0.46 * smooth(0.0, 0.5, far) * (-far * 0.12).exp());
                     // 白く抜くのは日のまわりだけで、ほかには細い山を残す
-                    t.clamp(0.0, lerp(1.0, 0.93, set.suji.min(1.0) * smooth(0.05, 0.3, far)))
+                    let u = u.clamp(0.0, lerp(1.0, 0.93, set.suji.min(1.0) * smooth(0.05, 0.3, far)));
+                    if k < 1.0 { lerp(t, u, k) } else { u }
                 })
             }
             _ => {
@@ -1321,6 +1365,22 @@ mod tests {
         hold[31] = 1.0;
         drop_specks(&mut c, 10, &hold, 3);
         assert!(c[0] == 0.0 && c[1] == 0.0 && c[30] == 1.0 && c[31] == 1.0 && isle.iter().all(|&i| c[i] == 1.0));
+    }
+
+    #[test]
+    fn 月は少しだけ数える() {
+        let maru = |x: f32, y: f32, r: f32| (0..24).map(|i| (i as f32 / 24.0 * std::f32::consts::TAU).sin_cos()).map(|(s, c)| (x + c * r, y + s * r)).collect::<Vec<_>>();
+        let kazoe = |v: &[Vec<(f32, f32)>]| tsuki(v, 0.5, &|_, _| false);
+        let tsuki1 = kazoe(&[maru(50.0, 40.0, 12.0)]);
+        assert!(tsuki1.len() == 1 && tsuki1[0].3 == 1.0);
+        // 小さな星が一緒にあっても、月だけを数える
+        let mut hosi: Vec<_> = (0..40).map(|i| maru(i as f32 * 8.0, 20.0, 1.0)).collect();
+        assert!(kazoe(&hosi).is_empty());
+        hosi.push(maru(50.0, 40.0, 12.0));
+        let v = kazoe(&hosi);
+        assert!(v.len() == 1 && v[0].3 == 1.0 && (v[0].0 - 50.0).abs() < 0.1);
+        // 細長い火の粉は、月ではない
+        assert!(kazoe(&[(0..40).map(|i| (i as f32, 0.3 * i as f32)).collect()]).is_empty());
     }
 
     #[test]
