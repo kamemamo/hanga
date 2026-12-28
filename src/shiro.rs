@@ -343,9 +343,19 @@ fn tsuki(rims: &[Vec<(f32, f32)>], masu: f32, karappo: &dyn Fn(usize, (f32, f32,
         .map(|(_, _, c)| c)
         .collect();
     let big = maru.iter().fold(0.0f32, |a, c| a.max(c.2));
-    let n = maru.iter().filter(|c| c.2 >= big * 0.5).count() as f32;
-    let all = (2.0 / n).powi(2).min(1.0);
-    maru.into_iter().map(|(x, y, r)| (x, y, r, all * smooth(0.3, 0.5, r / big))).filter(|c| c.3 > 0.2).collect()
+    // 数えるのは、丸い物だけでなく、空に接する光の全部。たまたま丸く見えた火の粉が、少しだけ残っても、まわりの火の粉で分かる
+    let haba = |s: &Vec<(f32, f32)>| {
+        let (a, b) = s.iter().fold(((f32::MAX, f32::MAX), (f32::MIN, f32::MIN)), |(a, b), p| ((a.0.min(p.0), a.1.min(p.1)), (b.0.max(p.0), b.1.max(p.1))));
+        (b.0 - a.0).hypot(b.1 - a.1) / 8f32.sqrt()
+    };
+    let habas: Vec<f32> = rims.iter().map(haba).collect();
+    maru.into_iter()
+        .map(|(x, y, r)| {
+            let n = habas.iter().filter(|&&h| h > r * 0.5 && h < r * 2.5).count().max(1) as f32;
+            (x, y, r, (2.0 / n).powi(2).min(1.0) * smooth(0.3, 0.5, r / big))
+        })
+        .filter(|c| c.3 > 0.2)
+        .collect()
 }
 
 /// 明るさの割合 x に、いくつの累乗を掛ければ、平均の明るさが want になるか
@@ -430,7 +440,7 @@ pub fn hori(
         }
         // 灯籠の火のように、ほかの物に囲まれた光は数えない
         let (na, rims): (Vec<u32>, Vec<_>) = rim.into_iter().filter(|(_, (n, s))| s.len() >= 6 && s.len() * 3 > *n).map(|(p, (_, s))| (p, s)).unzip();
-        // 円の中に空が多く見えるなら、1 つの丸い物ではない。木に隠れて分かれた月は、間が空でない
+        // 円の中に、空やほかの光る物が多く見えるなら、1 つの丸い物ではない（重なった火の粉のかたまりなど）。木に隠れて分かれた月は、間が空でない
         let karappo = |k: usize, c: (f32, f32, f32)| {
             let s = step as f32 / ppm;
             let mut nokori: std::collections::BTreeSet<usize> = (0..gw * gh).filter(|&g| key[mid(g)] == na[k]).collect();
@@ -444,10 +454,19 @@ pub fn hori(
                     }
                 }
             }
+            // いくつにも分かれているなら、空との境は、円の縁だけにあるはず
+            let oku = rims[k].iter().filter(|p| (p.0 - c.0).hypot(p.1 - c.1) < c.2 * 0.7).count();
+            if !nokori.is_empty() && oku * 10 > rims[k].len() {
+                return true;
+            }
             let (mut naka, mut sora) = (0, 0);
             for g in 0..gw * gh {
                 if (((g % gw) as f32 + 0.5) * s - c.0).hypot(((g / gw) as f32 + 0.5) * s - c.1) < c.2 {
-                    (naka, sora) = (naka + 1, sora + (key[mid(g)] == SORA) as usize);
+                    let i = mid(g);
+                    let hoka = || key[i] < KASUMI && key[i] != na[k] && men(i).is_some_and(|m| zai[m.mat as usize].hikaru > 0.0);
+                    let kara = key[i] == SORA || hoka();
+                    // 手前で隠している物は、数に入れない
+                    (naka, sora) = (naka + (kara || key[i] == na[k]) as usize, sora + kara as usize);
                 }
             }
             // ひと続きなら、三日月は残し、曲がった細い光だけを除く
@@ -1379,6 +1398,10 @@ mod tests {
         hosi.push(maru(50.0, 40.0, 12.0));
         let v = kazoe(&hosi);
         assert!(v.len() == 1 && v[0].3 == 1.0 && (v[0].0 - 50.0).abs() < 0.1);
+        // 細長い火の粉の中に、丸く見えるものが少しあっても、月ではない
+        let mut hi: Vec<_> = (0..30).map(|i| (0..20).map(|k| (i as f32 * 9.0, 0.3 * k as f32)).collect()).collect();
+        hi.push(maru(50.0, 40.0, 2.0));
+        assert!(kazoe(&hi).is_empty());
         // 細長い火の粉は、月ではない
         assert!(kazoe(&[(0..40).map(|i| (i as f32, 0.3 * i as f32)).collect()]).is_empty());
     }
