@@ -619,6 +619,10 @@ def polylines(me):
     return out
 
 
+# 「このコマの明暗にそろえる」で描いている間だけリストになり、描いた絵の明暗の基準が入る
+SOROERU = None
+
+
 class HangaRenderEngine(bpy.types.RenderEngine):
     bl_idname = "HANGA"
     bl_label = "Hanga（木版画）"
@@ -635,13 +639,13 @@ class HangaRenderEngine(bpy.types.RenderEngine):
                 export(depsgraph, w, h, src)
                 ready_bin()
                 cmd = [BIN, "render", src, dst]
-                if scene.hanga.plates_dir:
+                if scene.hanga.plates_dir and SOROERU is None:
                     cmd.append(bpy.path.abspath(scene.hanga.plates_dir))
                 self.update_stats("", "彫って、摺っています")
-                p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL if SOROERU is None else subprocess.PIPE, stderr=subprocess.PIPE)
                 while True:
                     try:
-                        _, err = p.communicate(timeout=0.1)
+                        out, err = p.communicate(timeout=0.1)
                         break
                     except subprocess.TimeoutExpired:
                         if self.test_break():
@@ -651,6 +655,8 @@ class HangaRenderEngine(bpy.types.RenderEngine):
                 if p.returncode != 0:
                     raise RuntimeError(err.decode("utf-8", "replace").strip()[-400:] or f"描画プログラムが止まりました（{p.returncode}）")
                 px = np.fromfile(dst, np.float32)
+                if SOROERU is not None:
+                    SOROERU.extend(l for l in out.decode("utf-8", "replace").splitlines() if l.startswith("kijun "))
             except (RuntimeError, OSError) as e:
                 self.report({"ERROR"}, f"Hanga: {e}")
                 return
@@ -938,31 +944,35 @@ class HANGA_OT_color(bpy.types.Operator):
 class HANGA_OT_soroeru(bpy.types.Operator):
     bl_idname = "hanga.soroeru"
     bl_label = "このコマの明暗にそろえる"
-    bl_description = "アニメのために、今のコマを一度彫って明暗の基準を決め、どのコマでもそれを使う"
+    bl_description = "アニメのために、今のコマを一度描いて明暗の基準を決め、どのコマでもそれを使う"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        h = context.scene.hanga
-        h.kijun_on = False
+        global SOROERU
+        h, r = context.scene.hanga, context.scene.render
+        old = h.kijun_on, r.use_compositing, r.use_sequencer
+        # 3D ビューに見える物とレンダーに写る物は違うので、F12 と同じ道を通して基準を決める。
+        # コンポジターのファイル出力と、動画の編集には、触らせない
+        h.kijun_on = r.use_compositing = r.use_sequencer = False
+        SOROERU = []
         try:
-            with tempfile.TemporaryDirectory(prefix="hanga_") as d:
-                src, dst = os.path.join(d, "in"), os.path.join(d, "out")
-                export(context.evaluated_depsgraph_get(), *render_size(context.scene), src)
-                ready_bin()
-                p = subprocess.run([BIN, "render", src, dst], capture_output=True, text=True)
-            line = next((l for l in p.stdout.splitlines() if l.startswith("kijun ")), None)
-            if line is None:
-                raise RuntimeError(p.stderr.strip() or "描画プログラムが止まりました")
-        except (RuntimeError, OSError) as e:
+            bpy.ops.render.render(scene=context.scene.name)
+            if not SOROERU:
+                raise RuntimeError("明暗の基準を決められませんでした")
+            h.kijun = [float(x) for x in SOROERU[0].split()[1:]]
+        except RuntimeError as e:
+            h.kijun_on = old[0]
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
-        h.kijun = [float(x) for x in line.split()[1:]]
+        finally:
+            SOROERU = None
+            r.use_compositing, r.use_sequencer = old[1:]
         h.kijun_on = True
         return {"FINISHED"}
 
     @classmethod
     def poll(cls, context):
-        return context.scene.hanga.sakufu == "SHIRO" and context.scene.camera is not None
+        return context.scene.render.engine == "HANGA" and context.scene.hanga.sakufu == "SHIRO" and context.scene.camera is not None
 
 
 class Panel:
