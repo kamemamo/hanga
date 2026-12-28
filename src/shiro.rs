@@ -414,6 +414,8 @@ pub fn hori(
         /// ワールドでの位置と刀の向き、むらを付けるか
         p: V3,
         q: V3,
+        /// 刀の向きの長さが、紙の上で何分の 1 に縮んで見えるか
+        chijimi: f32,
         flat: bool,
     }
     let masu: Vec<Masu> = (0..gw * gh)
@@ -429,7 +431,7 @@ pub fn hori(
                 // 日や月があれば、いちばん近いものから放射状に彫る
                 let from = hoshi.iter().map(|c| (x - c.0, y - c.1)).min_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
                 let d = from.filter(|d| part == SORA && d.0.hypot(d.1) > 0.1).map_or((1.0 / l, a / l), |d| (d.0 / d.0.hypot(d.1), d.1 / d.0.hypot(d.1)));
-                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d, l: (0.0, 0.0), part: if part < KASUMI { KASUMI } else { part }, katana: 2, dist: 0.0, p: V3::default(), q: V3::default(), flat: false };
+                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d, l: (0.0, 0.0), part: if part < KASUMI { KASUMI } else { part }, katana: 2, dist: 0.0, p: V3::default(), q: V3::default(), chijimi: 1.0, flat: false };
             };
             let z = &zai[m.mat as usize];
             let eye = if v.cam.persp { m.p.unit() } else { v3(0.0, 1.0, 0.0) };
@@ -443,11 +445,16 @@ pub fn hori(
             let near: Vec<(V3, f32)> = li.iter().map(|l| l.at(m.p, V3::default())).map(|(d, _, e)| (d, e)).collect();
             let all: f32 = near.iter().map(|l| l.1).sum();
             let (mut hi, mut best) = (0.0, (0.0, up));
+            // 刀の向きを決める光: 面の向いている側にあるうちで、いちばん強いもの
+            let mut muki: (f32, Option<(usize, V3)>) = (0.0, None);
             for (k, l) in li.iter().enumerate() {
                 let (d0, e0) = near[k];
                 // 刀の向きは、影の中でも、いちばん強い光から決める
                 if e0 > best.0 {
                     best = (e0, d0);
+                }
+                if e0 > muki.0 && (gn.dot(d0) > 0.0 || z.thin) {
+                    muki = (e0, Some((k, d0)));
                 }
                 if e0 <= all * 0.004 {
                     continue;
@@ -489,13 +496,23 @@ pub fn hori(
             // 面に沿う向きを、紙の上へ写す
             let f = m.g;
             let flat = |q: V3| if fine(part) { q - eye * eye.dot(q) } else { q - f * f.dot(q) };
-            let d = m
-                .a
-                .map(flat)
-                .filter(|a| a.len() > 0.2 && !fine(part))
-                .or_else(|| [best.1, up, v3(1.0, 0.0, 0.0)].into_iter().map(flat).find(|d| d.len() > 0.06))
-                .unwrap_or(up)
-                .unit();
+            let hikari = [muki.1.map_or(best.1, |k| k.1), up, v3(1.0, 0.0, 0.0)].into_iter().map(flat).find(|d| d.len() > 0.06).unwrap_or(up).unit();
+            let d = m.a.map(flat).filter(|a| a.len() > 0.2 && !fine(part)).map_or_else(
+                || {
+                    // 灯りの近くは、灯りから放射状に彫る。ほかの傾いた面は、水の流れ落ちる向きに彫って、山や屋根の形を見せる
+                    let c = &v.cam;
+                    let kami = |p: V3| if !c.persp { Some((c.fx * p.x, c.fy * p.z)) } else if p.y > 0.01 { Some((c.fx * p.x / p.y, c.fy * (p.z - c.eye) / p.y)) } else { None };
+                    let hosha = muki.1.filter(|k| li[k.0].kind != 1).and_then(|k| Some((kami(li[k.0].p)?, kami(m.p)?))).map_or(0.0, |(a, b)| smooth(170.0, 100.0, (a.0 - b.0).hypot(a.1 - b.1) / ppm));
+                    let sita = up - n * n.dot(up);
+                    let k = if fine(part) || z.thin { 0.0 } else { smooth(0.18, 0.42, sita.len().max((up - gn * gn.dot(up)).len())) * (1.0 - hosha) };
+                    let sita = flat(sita);
+                    let sita = if sita.dot(hikari) < 0.0 { -sita } else { sita };
+                    let d = hikari * (1.0 - k) + sita * (k / sita.len().max(1e-6));
+                    if d.len() > 0.05 { d } else { hikari }
+                },
+                |a| a,
+            );
+            let d = d.unit();
             // 細長い物と細かい葉は三角刀、紙と光る物は平刀。道や床のように寝た面は、細長くても丸刀
             let katana = match z.katana {
                 0 if m.a.is_some() && m.g.dot(up).abs() < 0.9 || fine(part) => 2,
@@ -507,9 +524,10 @@ pub fn hori(
             let kami = |d: V3| {
                 let s = if c_.persp { (c_.fx * (d.x * m.p.y - m.p.x * d.y), -c_.fy * (d.z * m.p.y - (m.p.z - c_.eye) * d.y)) } else { (c_.fx * d.x, -c_.fy * d.z) };
                 let l = s.0.hypot(s.1).max(1e-9);
-                (s.0 / l, s.1 / l)
+                ((s.0 / l, s.1 / l), l / c_.fx / if c_.persp { m.p.y.max(1e-6) } else { 1.0 })
             };
-            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: kami(d), l: kami(best.1), part, katana, dist: v.dist(i), p: world(m.p, 1.0), q: world(d, 0.0), flat: !z.thin && z.hikaru <= 0.0 && !fine(part) }
+            let (d_, chijimi) = kami(d);
+            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: d_, l: kami(best.1).0, part, katana, dist: v.dist(i), p: world(m.p, 1.0), q: world(d, 0.0), chijimi, flat: !z.thin && z.hikaru <= 0.0 && !fine(part) }
         })
         .collect();
 
@@ -585,7 +603,8 @@ pub fn hori(
             let one = if v.cam.persp { m.dist.max(1e-6) / v.cam.fx } else { 1.0 / v.cam.fx } * ppm;
             let e = (one * 22.0 * if v.cam.persp { (half / m.dist.max(1e-6)).sqrt().clamp(0.5, 1.6) } else { 1.0 }).max(1e-9).log2();
             // 幹や柱のような細長い物では、長さに沿って、うんと伸ばす
-            let long = if m.katana == 2 { 0.75 } else { 0.2 };
+            // 奥行きの向きに彫る斜面では、まだらが紙の上で横長につぶれて、横の段に見えるので、縮む分だけ伸ばす
+            let long = if m.katana == 2 { 0.75 } else { 0.2 / m.chijimi.clamp(0.2, 1.0) };
             let n = |e: f32| {
                 let k = (-e).exp2();
                 // 刀の流れに沿って何点か見て、その平均をとる
