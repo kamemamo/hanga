@@ -256,6 +256,9 @@ const UMERU: f32 = 0.1;
 /// 傾いた面に付けるまだらの、寝た面に対する強さ
 const SHAMEN: f32 = 0.12;
 
+/// 彫り始めの点を選ぶときの、縁からの遠さ（mm）
+const HERI: f32 = 6.0;
+
 /// 残した山を、白くさらった所へ抜く長さ（mm）の上限
 const NUKI: f32 = 12.0;
 
@@ -350,6 +353,11 @@ fn rank(mut v: Vec<f32>, t: f32) -> f32 {
     }
     let k = ((v.len() - 1) as f32 * t) as usize;
     *v.select_nth_unstable_by(k, f32::total_cmp).1
+}
+
+/// 0, -1, 1, -2, 2 … を、0 からの番号にする
+fn ban(k: i32) -> u32 {
+    if k < 0 { -k as u32 * 2 - 1 } else { k as u32 * 2 }
 }
 
 /// 主版を彫る。残した所（黒）が 1。key は画素の区切り（物と面のまとまり）、fine は木の葉のような細かい面の集まり、
@@ -873,41 +881,87 @@ pub fn hori(
         q: (f32, f32),
         i: i32,
         j: i32,
+        /// 送り元の列の区切り。物の境を越えては送らない。越えると、動く波の列が、動かない岩の彫り方まで決めてしまう
+        part: Option<u32>,
     }
     // 列の長さの上限。流れが輪になっていると、終わりがない
     let hashi = (w + h) as f32;
-    let okuru = |o: &Tsugi, line: &[(f32, f32)], gap: f32| -> Vec<Tsugi> {
-        let every = ((8.0 * unit * ppm / st) as usize).max(4);
-        (0..line.len().div_ceil(every))
-            .flat_map(|m| [(m, -1.0f32), (m, 1.0)])
-            .zip(0..)
-            .map(|((m, e), n)| {
-                let k = (m * every + (hash(o.i, o.j, 1000 + n) * every as f32) as usize).min(line.len() - 1);
+    // 列の中の場所は、列の端ではなく、始めた点（moto 番目）から数える。端から数えると、物の見えている端が少し動いただけで、
+    // 隣の列も切れ目も全部ずれて、アニメでは、動いていない所まで彫り直しになる
+    let okuru = |o: &Tsugi, line: &[(f32, f32)], moto: usize, gap: f32| -> Vec<Tsugi> {
+        let every = ((8.0 * unit * ppm / st) as i32).max(4);
+        let (moto, n) = (moto as i32, line.len() as i32);
+        // 始めた点に近いほうから
+        let far = moto.max(n - moto) / every + 1;
+        let mut ks: Vec<(i32, i32)> = (0..=far).flat_map(|m| [m, -m - 1]).map(|m| (m, moto + m * every + (hash(o.i, o.j, 1000 + ban(m)) * every as f32) as i32)).filter(|k| (0..n).contains(&k.1)).collect();
+        if ks.is_empty() {
+            ks.push((0, moto));
+        }
+        ks.into_iter()
+            .flat_map(|(m, k)| [(m, k, -1.0f32), (m, k, 1.0)])
+            .map(|(m, k, e)| {
+                let (k, n) = (k as usize, ban(m) * 2 + (e > 0.0) as u32);
                 let (a, b) = (line[k.max(1) - 1], line[(k + 1).min(line.len() - 1)]);
                 let l = (b.0 - a.0).hypot(b.1 - a.1).max(1e-6);
                 let e = e * gap * lerp(1.01, 1.08, hash(o.i, o.j, 2000 + n)) / l;
                 let (i, j) = ((hash(o.i, o.j, 3000 + n) * 1e6) as i32, (hash(o.i, o.j, 4000 + n) * 1e6) as i32);
-                Tsugi { q: (line[k].0 - (b.1 - a.1) * e, line[k].1 + (b.0 - a.0) * e), i, j }
+                Tsugi { q: (line[k].0 - (b.1 - a.1) * e, line[k].1 + (b.0 - a.0) * e), i, j, part: o.part }
             })
             .collect()
     };
-    // 列を、長短の彫り跡に刻む。long は 0〜1 から長さ（画素）を決める。最後が短く余ったら、前につなげる
-    let kizamu = |line: &[(f32, f32)], i: i32, j: i32, kasane: usize, long: &dyn Fn(f32) -> f32| -> Vec<std::ops::Range<usize>> {
-        let (mut a, mut k, mut o) = (0, 0, vec![]);
-        while a < line.len() {
-            // はじめの 1 本は途中からにして、隣の列と切れ目が並ばないようにする
-            let n = (long(hash(i, j, 5000 + k)) * if k == 0 { lerp(0.3, 1.0, hash(i, j, 5999)) } else { 1.0 } / st) as usize;
-            let b = a + n.max(3);
-            let b = if b + (long(0.0) * 0.6 / st) as usize >= line.len() { line.len() } else { b };
-            // 抜きは細く長いので、次の彫り跡を重ねる。どこも同じ重なりでは、切れ目が黒い粒になって一面に散るので、
-            // ほとんどは深く重ねて 1 本の長い線に見せ、7 本に 1 本だけ切れ目を見せる
-            // 暗い所では、切れ目が大きな黒い粒になるので、見せない
-            let kurai = line.get(b).and_then(|p| cell_at(p.0, p.1)).map_or(1.0, |g| tone[g]);
-            let kasane = if hash(i, j, 5500 + k) < 0.14 * smooth(0.5, 0.7, kurai) { kasane } else { kasane * 3 };
-            o.push(a..(b + (b - a) * kasane / 100).min(line.len()));
+    // 列を、長短の彫り跡に刻む。long は 0〜1 から長さ（画素）を決める。端が短く余ったら、隣につなげる。答えは、彫り跡の番号と範囲
+    let kizamu = |line: &[(f32, f32)], moto: usize, i: i32, j: i32, kasane: usize, long: &dyn Fn(f32) -> f32| -> Vec<(u32, std::ops::Range<usize>)> {
+        let nagasa = |k: i32| ((long(hash(i, j, 5000 + ban(k))) / st) as i32).max(3);
+        let (n, least) = (line.len() as i32, (long(0.0) * 0.6 / st) as i32);
+        // 始めた点は、1 本目の途中に置いて、隣の列と切れ目が並ばないようにする
+        let (mut k, mut a) = (0, moto as i32 - (nagasa(0) as f32 * hash(i, j, 5999)) as i32);
+        while a > 0 {
+            k -= 1;
+            a -= nagasa(k);
+        }
+        let mut o: Vec<(i32, i32, i32)> = vec![];
+        while a < n {
+            let b = a + nagasa(k);
+            // 端で短く切れるものは、隣とつなげる
+            match o.last_mut() {
+                Some(e) if n - a <= least || e.2 <= least => (e.0, e.2) = (if e.2 <= least { k } else { e.0 }, b.min(n)),
+                _ => {
+                    if b > 0 {
+                        o.push((k, a.max(0), b.min(n)));
+                    }
+                }
+            }
             (a, k) = (b, k + 1);
         }
-        o
+        o.into_iter()
+            .map(|(k, a, b)| {
+                // 抜きは細く長いので、次の彫り跡を重ねる。どこも同じ重なりでは、切れ目が黒い粒になって一面に散るので、
+                // ほとんどは深く重ねて 1 本の長い線に見せ、7 本に 1 本だけ切れ目を見せる
+                // 暗い所では、切れ目が大きな黒い粒になるので、見せない
+                let kurai = line.get(b as usize).and_then(|p| cell_at(p.0, p.1)).map_or(1.0, |g| tone[g]);
+                let kasane = if hash(i, j, 5500 + ban(k)) < 0.14 * smooth(0.5, 0.7, kurai) { kasane } else { kasane * 3 };
+                (ban(k), a as usize..((b + (b - a) * kasane as i32 / 100).min(n)) as usize)
+            })
+            .collect()
+    };
+    // 彫り始めの点は、同じ彫り方をする所の、縁から離れた内側を先にする。縁のそばから始めると、
+    // 前を横切る物や波で縁が少し動いただけで、最初の 1 本が入れ替わり、面の全部が彫り直しになる
+    let uchi = |ok: &dyn Fn(usize) -> bool| -> Vec<&(f32, i32, i32)> {
+        let far = HERI * ppm / step as f32;
+        let mut a: Vec<f32> = (0..gw * gh).map(|g| if ok(g) { far } else { 0.0 }).collect();
+        let onaji = |a: &[f32], g: usize, j: usize| if masu[g].part == masu[j].part { a[j] } else { 0.0 };
+        for g in 0..gw * gh {
+            let (x, y) = (g % gw, g / gw);
+            let e = (if x > 0 { onaji(&a, g, g - 1) } else { far }).min(if y > 0 { onaji(&a, g, g - gw) } else { far });
+            a[g] = a[g].min(e + 1.0);
+        }
+        for g in (0..gw * gh).rev() {
+            let (x, y) = (g % gw, g / gw);
+            let e = (if x + 1 < gw { onaji(&a, g, g + 1) } else { far }).min(if y + 1 < gh { onaji(&a, g, g + gw) } else { far });
+            a[g] = a[g].min(e + 1.0);
+        }
+        let (naka, heri): (Vec<_>, Vec<_>) = seeds.iter().partition(|&&(_, i, j)| cell_at((i as f32 + 0.5) * s * ppm, (j as f32 + 0.5) * s * ppm).is_some_and(|g| a[g] >= far));
+        naka.into_iter().chain(heri).collect()
     };
     let mut matsu = std::collections::VecDeque::new();
     // 1 本彫って、物の境の内側だけを板に写す
@@ -927,13 +981,17 @@ pub fn hori(
             }
         }
     };
-    for &(_, i, j) in &seeds {
+    for &(_, i, j) in uchi(&|g| tone[g] >= DARK && !akarui[g] && !blank(masu[g].part)) {
         let q = ((i as f32 + hash(i, j, 62)) * s * ppm, (j as f32 + hash(i, j, 63)) * s * ppm);
-        matsu.push_back(Tsugi { q, i, j });
+        matsu.push_back(Tsugi { q, i, j, part: None });
         while let Some(o) = matsu.pop_front() {
-            let Tsugi { q, i, j } = o;
+            let Tsugi { q, i, j, .. } = o;
             let Some(g) = cell_at(q.0, q.1) else { continue };
             let (t, part) = (tone[g], masu[g].part);
+            if o.part.is_some_and(|p| p != part) {
+                continue;
+            }
+            let o = Tsugi { part: Some(part), ..o };
             if t < DARK || akarui[g] || blank(part) || !clear(&drawn, q.0, q.1, part, gap(t, g)) {
                 continue;
             }
@@ -946,6 +1004,7 @@ pub fn hori(
             let run = |sign: f32, long: f32| nagare(q, sign, long, &|r, n| tone[n] >= DARK * 0.8 && clear(&drawn, r.0, r.1, part, gap(tone[n], n) * if hitotsu { 0.72 } else { lerp(0.45, 0.72, smooth(0.55, 0.8, tone[n])) }));
             let k = lerp(0.3, 0.7, hash(i, j, 65));
             let mut line: Vec<(f32, f32)> = run(-1.0, long * k).into_iter().rev().collect();
+            let moto = line.len();
             line.push(q);
             line.extend(run(1.0, long * (1.0 - k)));
             let n = line.len();
@@ -972,16 +1031,16 @@ pub fn hori(
                 drawn[(p.1 / cell) as usize * cw + (p.0 / cell) as usize].push((p.0, p.1, part));
             }
             if !hitotsu {
-                matsu.extend(okuru(&o, &line, gap(t, g)));
+                matsu.extend(okuru(&o, &line, moto, gap(t, g)));
             }
-            for (at, kire) in (if hitotsu { vec![0..n] } else { kizamu(&line, i, j, 16, &nagasa) }).into_iter().enumerate() {
+            for (at, kire) in if hitotsu { vec![(0, 0..n)] } else { kizamu(&line, moto, i, j, 16, &nagasa) } {
                 let (line, semai) = (&line[kire.clone()], &semai[kire]);
                 let n = line.len();
                 if n < 3 {
                     continue;
                 }
-                let id = (hash(i, j, 6000 + at as u32) * 1e6) as i32;
-                let flip = hash(i, j, 7000 + at as u32) < 0.12;
+                let id = (hash(i, j, 6000 + at) * 1e6) as i32;
+                let flip = hash(i, j, 7000 + at) < 0.12;
                 // 明るいほど深く、太い。短い彫り跡は、丸い玉に見えないように細くする
                 let most = if no_ == 3 { f32::MAX } else { 0.36 * n as f32 * st };
                 let wd: Vec<f32> = (0..n)
@@ -1046,13 +1105,17 @@ pub fn hori(
     // これより明るければ、山を残さず真っ白にさらう。灯りを透かす紙は、線が多いとガラスに見えるので、早めに白くする。灯りそのものには残さない
     let shiroi = |g: usize| if masu[g].katana != 3 { 0.97 } else if masu[g].glow > 0.0 { 0.0 } else { 0.84 };
     let mut drawn: Vec<Vec<(f32, f32, u32)>> = vec![vec![]; cw * ch];
-    for &(_, i, j) in &seeds {
+    for &(_, i, j) in uchi(&|g| akarui[g] && tone[g] <= shiroi(g)) {
         let q = ((i as f32 + hash(i, j, 162)) * s * ppm, (j as f32 + hash(i, j, 163)) * s * ppm);
-        matsu.push_back(Tsugi { q, i, j });
+        matsu.push_back(Tsugi { q, i, j, part: None });
         while let Some(o) = matsu.pop_front() {
-            let Tsugi { q, i, j } = o;
+            let Tsugi { q, i, j, .. } = o;
             let Some(g) = cell_at(q.0, q.1) else { continue };
             let (t, part) = (tone[g], masu[g].part);
+            if o.part.is_some_and(|p| p != part) {
+                continue;
+            }
+            let o = Tsugi { part: Some(part), ..o };
             if !akarui[g] || t > shiroi(g) || !clear(&drawn, q.0, q.1, part, sukima(t, g)) {
                 continue;
             }
@@ -1068,6 +1131,7 @@ pub fn hori(
             };
             nobasu(0);
             let mut line: Vec<(f32, f32)> = nagare(q, -1.0, hashi, &ok).into_iter().rev().collect();
+            let moto = line.len();
             line.push(q);
             nobasu(1);
             line.extend(nagare(q, 1.0, hashi, &ok));
@@ -1078,14 +1142,14 @@ pub fn hori(
             for p in &line {
                 drawn[(p.1 / cell) as usize * cw + (p.0 / cell) as usize].push((p.0, p.1, part));
             }
-            matsu.extend(okuru(&o, &line, sukima(t, g)));
-            for (at, kire) in kizamu(&line, i, j, 0, &nagasa).into_iter().enumerate() {
+            matsu.extend(okuru(&o, &line, moto, sukima(t, g)));
+            for (at, kire) in kizamu(&line, moto, i, j, 0, &nagasa) {
                 let line = &line[kire];
                 let n = line.len();
                 if n < 3 {
                     continue;
                 }
-                let id = (hash(i, j, 6000 + at as u32) * 1e6) as i32;
+                let id = (hash(i, j, 6000 + at) * 1e6) as i32;
                 let akarusa: Vec<f32> = line.iter().map(|p| ((cell_at(p.0, p.1).map_or(1.0, |g| tone[g]) - SARAU) / (1.0 - SARAU)).clamp(0.0, 1.0)).collect();
                 let nara = (2.5 * unit * size[g] * ppm / st) as usize;
                 let wd: Vec<f32> = (0..n)
