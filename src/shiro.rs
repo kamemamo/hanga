@@ -588,6 +588,8 @@ pub fn hori(
     let mut tone = tone;
     let half = set.kijun.map_or_else(|| rank(masu.iter().filter(|m| m.part < KASUMI).map(|m| m.dist).collect(), 0.5).max(1e-6), |k| k[5]);
     let kijun = [top, sky, lit, white, g, half];
+    // まだらを付ける前の明るさ。本当の影を見分けるのに使う
+    let moto = tone.clone();
     // 広い面には、彫り残しとさらいのまとまりを作る。刀の流れに沿って伸びた形にする
     if set.kyojaku > 0.0 {
         let mut area: std::collections::HashMap<u32, f32> = Default::default();
@@ -724,6 +726,19 @@ pub fn hori(
             t + (akarusa - t).max(0.0) * (k * far).min(1.0)
         })
         .collect();
+    // 明るい所に落ちる細い影は、山を太らせて彫るとはしごのように途切れるので、彫らずに黒い形のまま残す
+    let hiroku = {
+        let (mut s, mut a) = (vec![0.0f32; gw * gh], vec![0.0f32; gw * gh]);
+        for g in 0..gw * gh {
+            if masu[g].part < KASUMI && masu[g].flat {
+                (s[g], a[g]) = (moto[g], 1.0);
+            }
+        }
+        let k = 2.6 * ppm / step as f32;
+        let (s, a) = (blur(&s, gw, gh, k), blur(&a, gw, gh, k));
+        move |g: usize| if a[g] > 1e-3 { s[g] / a[g] } else { 0.0 }
+    };
+    let tone: Vec<f32> = tone.iter().enumerate().map(|(g, &t)| if masu[g].part < KASUMI && masu[g].flat { t * (1.0 - smooth(0.55, 0.75, hiroku(g)) * smooth(0.5, 0.3, moto[g])) } else { t }).collect();
     let tone: Vec<f32> = (0..gw * gh)
         .into_par_iter()
         .map(|g| {
@@ -735,7 +750,12 @@ pub fn hori(
             let d = near(g, r as i32)
                 .filter(|&(_, j)| masu[j].part != me && masu[j].part < KASUMI && inv[j] > back * 1.25 + 1e-9)
                 // 暗い物の後ろが明るければ、縁を残さなくても前後が分かれる
-                .fold(1.0f32, |d, (l, j)| d.min((l / r).max(set.taihi.min(1.0) * smooth(0.25, 0.05, tone[j]) * smooth(0.08, 0.3, tone[g]))));
+                // 杭や電柱のような細い物も、後ろが明るければ黒い線で立つ。縁を残すと、杭のまわりに黒い塊が付く
+                .fold(1.0f32, |d, (l, j)| {
+                    let kurai = set.taihi.min(1.0) * smooth(0.25, 0.05, tone[j]) * smooth(0.08, 0.3, tone[g]);
+                    let hosoi = if bar[mid(j)] { smooth(0.55, 0.7, tone[g]) } else { 0.0 };
+                    d.min((l / r).max(kurai).max(hosoi))
+                });
             // 明るい空では、境だけを細く残す
             tone[g] * smooth(0.15, 1.0, if me == SORA && set.sky == 2 { (d * 2.5).min(1.0) } else { d })
         })
@@ -795,7 +815,12 @@ pub fn hori(
     drop_specks(&mut a, gw, &vec![0.0; gw * gh], least);
     let mut b: Vec<f32> = a.iter().map(|a| 1.0 - a).collect();
     drop_specks(&mut b, gw, &(0..gw * gh).map(|g| !dekiru(g) as u8 as f32).collect::<Vec<_>>(), least);
-    let akarui: Vec<bool> = b.iter().map(|&b| b < 0.5).collect();
+    // 影と影の間の細い明るい帯は、刀の向きと交わると、短い跡が縫い目のように並ぶので、ひと続きにさらう
+    // 垣根のすきまのような小さな所まで拾うと、かえって散らかるので、ならしてから、広さのある帯だけにする
+    let hosoi: Vec<f32> = (0..gw * gh).map(|g| (dekiru(g) && masu[g].flat && moto[g] > 0.6 && hiroku(g) < 0.55) as u8 as f32).collect();
+    let mut hosoi: Vec<f32> = blur_in(&blur_in(&hosoi)).iter().enumerate().map(|(g, &a)| (dekiru(g) && a > 0.5) as u8 as f32).collect();
+    drop_specks(&mut hosoi, gw, &vec![0.0; gw * gh], least);
+    let akarui: Vec<bool> = b.iter().zip(&hosoi).map(|(&b, &h)| b < 0.5 || h > 0.5).collect();
     // q から刀の流れをたどる。ok は、そこへ進んでよいか
     let nagare = |q: (f32, f32), sign: f32, long: f32, ok: &dyn Fn((f32, f32), usize) -> bool| {
         let g = cell_at(q.0, q.1).unwrap_or(0);
@@ -850,7 +875,9 @@ pub fn hori(
             let n = (long(hash(i, j, 5000 + k)) * if k == 0 { lerp(0.3, 1.0, hash(i, j, 5999)) } else { 1.0 } / st) as usize;
             let b = a + n.max(3);
             let b = if b + (long(0.0) * 0.6 / st) as usize >= line.len() { line.len() } else { b };
-            // 抜きは細く長いので、次の彫り跡を少し重ねて、切れ目が黒く開かないようにする
+            // 抜きは細く長いので、次の彫り跡を重ねる。どこも同じ重なりでは、切れ目が黒い粒になって一面に散るので、
+            // ほとんどは深く重ねて 1 本の長い線に見せ、7 本に 1 本だけ切れ目を見せる
+            let kasane = if hash(i, j, 5500 + k) < 0.14 { kasane } else { kasane * 3 };
             o.push(a..(b + (b - a) * kasane / 100).min(line.len()));
             (a, k) = (b, k + 1);
         }
@@ -888,7 +915,7 @@ pub fn hori(
             let long = KATANA[no_].long * size[g] / KATANA[no_].gap;
             // 紙と細かい葉は 1 本ずつ、ほかの面は、端まで通る列にする
             let hitotsu = no_ == 3 || part < SORA && fine(part);
-            let nagasa = |r: f32| if no_ == 3 { lerp(6.0, 24.0, r) } else { lerp(10.0, 46.0, r) } * unit * long * lerp(0.6, 1.0, t) * ppm;
+            let nagasa = |r: f32| if no_ == 3 { lerp(6.0, 24.0, r) } else { lerp(10.0, 46.0, r) * lerp(1.7, 1.0, smooth(0.2, 0.7, t)) } * unit * long * lerp(0.6, 1.0, t) * ppm;
             let long = if hitotsu { nagasa(hash(i, j, 64)) } else { hashi };
             let run = |sign: f32, long: f32| nagare(q, sign, long, &|r, n| tone[n] >= DARK * 0.8 && clear(&drawn, r.0, r.1, part, gap(tone[n], n) * 0.72));
             let k = lerp(0.3, 0.7, hash(i, j, 65));
@@ -897,7 +924,7 @@ pub fn hori(
             line.extend(run(1.0, long * (1.0 - k)));
             let n = line.len();
             // 点のような彫りは散らかって見えるので、細かい葉の外では彫らない
-            if n < 3 || (n as f32) * st < if part < SORA && fine(part) { 0.9 } else { 2.2 * size[g] } * unit.min(1.0) * ppm {
+            if n < 3 || (n as f32) * st < if part < SORA && fine(part) { 0.9 } else { lerp(if no_ == 3 { 2.2 } else { 5.0 }, 2.2, smooth(0.15, 0.5, t)) * size[g] } * unit.min(1.0) * ppm {
                 continue;
             }
             // 紙では、白くさらう所からわずかにはみ出す彫り跡は彫らない。四角い端が並んで、境がこぶのように見える
