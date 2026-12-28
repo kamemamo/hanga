@@ -55,6 +55,8 @@ struct Material {
     hikaru: f32,
     /// 白黒の木版で使う刀。0 自動、1 丸刀、2 三角刀、3 平刀
     katana: u32,
+    /// 波を彫る水面
+    nami: Option<crate::nami::Set>,
 }
 
 /// 版の組み合わせごとの、摺り上がりの色（線形の sRGB）。彫る版は摺る力では変わらないので、ふつうの力（1）で比べる
@@ -226,6 +228,8 @@ impl Plan for BlenderPlan<'_> {
             return 0.0;
         }
         let far = if v.cam.persp { (self.near / d.max(1e-6)).powf(0.4).clamp(0.38, 1.15) } else { 1.0 };
+        // 波の峰の線は、奥へ行くほど細くして消す
+        let far = if ma == mb && v.cam.persp && self.mats[ma as usize].nami.is_some() { far * smooth(0.10, 0.45, self.near / d.max(1e-6)) } else { far };
         // かすむ所では、線も細く消えていく
         let far = if self.auto[front as usize] == Boka::Far {
             far * (1.0 - self.boka * 0.9 * self.haze(front, (a / v.w) as f32 / v.ppm)) * if jump { 1.0 } else { 1.0 - 0.6 * self.boka }
@@ -367,7 +371,9 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     for _ in 0..r.u()? {
         let rgb = r.fs()?;
         let (auto, mask, line, shade, bokashi, sukeru, horisen) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
-        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen, hikaru: r.f()?, katana: r.u()? });
+        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen, hikaru: r.f()?, katana: r.u()?, nami: None });
+        let (on, [kan, futosa, tani, itadaki]) = (r.u()? == 1, r.fs()?);
+        mats.last_mut().unwrap().nami = on.then_some(crate::nami::Set { kan, futosa, tani, itadaki });
     }
     let f12 = geo.is_none();
     let mut own = None;
@@ -679,7 +685,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             .collect();
         // 霞は、紙の地を残すだけの、線のない面
         let no = mats.len() as u32;
-        mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0, hikaru: 0.0, katana: 0 });
+        mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0, hikaru: 0.0, katana: 0, nami: None });
         set.push([0, 0]);
         span.push((0.0, hmm));
         auto.push(Boka::Off);
@@ -699,6 +705,23 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             }
         }
     }
+
+    // 波を彫る水面。高さは場面の座標で測る（world は、場面からカメラへの変換）
+    let sekai = |p: V3, o: f32| {
+        let (a, q) = (&world, v3(p.x - world[3] * o, p.y - world[7] * o, p.z - world[11] * o));
+        v3(a[0] * q.x + a[4] * q.y + a[8] * q.z, a[1] * q.x + a[5] * q.y + a[9] * q.z, a[2] * q.x + a[6] * q.y + a[10] * q.z)
+    };
+    let nami: Vec<Option<crate::nami::Nami>> = (0..mats.len())
+        .map(|m| {
+            let set = mats[m].nami?;
+            // 高さの基準は、写っている所でなく水面の全体から決める。視点を動かしても、線が水の上に留まる
+            let of: Vec<usize> = (0..nt).filter(|&t| tm[t] as usize == m).collect();
+            let z = of.iter().step_by(of.len() / 200_000 + 1).map(|&t| sekai(move_(pt(pos, t * 9)), 1.0).z).collect();
+            let d: Vec<f32> = (0..w * h).step_by(53).filter(|&i| mat[i] as usize == m && face[i] != u32::MAX).map(|i| v.dist(i)).collect();
+            let haba = if persp { near } else { w as f32 / cam.fx };
+            crate::nami::Nami::new(set, z, d, haba, persp.then(|| sekai(V3::default(), 1.0)), sekai(v3(0.0, 1.0, 0.0), 0.0))
+        })
+        .collect();
 
     if shiro {
         use crate::shiro::*;
@@ -764,14 +787,32 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
                 2 => Some(flat.cross(a)),
                 _ => long.then_some(a),
             });
-            Some(Men { p, n: if s.dot(flat) < 0.0 { -s } else { s }, g: flat, a, mat: m })
+            let n = if s.dot(flat) < 0.0 { -s } else { s };
+            let (mut a, mut yama) = (a, None);
+            if let Some(k) = &nami[m as usize] {
+                let q = sekai(p, 1.0);
+                let d = k.muki(q, sekai(n, 0.0));
+                let d = v3(world[0] * d.x + world[1] * d.y + world[2] * d.z, world[4] * d.x + world[5] * d.y + world[6] * d.z, world[8] * d.x + world[9] * d.y + world[10] * d.z).unit();
+                // 凪いだ水面では、刀を横に寝かせる。むらの線をそのままたどると、木の節のような渦になる
+                let d = if d.x < 0.0 { -d } else { d } * (1.0 - 0.85 * k.nagi) + v3(0.85 * k.nagi, 0.0, 0.0);
+                a = (d.len() > 1e-3).then(|| d.unit());
+                yama = Some(k.takasa(q));
+            }
+            Some(Men { p, n, g: flat, a, mat: m, yama })
         };
         if hikari.is_empty() {
             hikari.push(Hikari { kind: 1, p: light, n: -light, e: 1.0, r: 0.01, cos: (0.0, 0.0) });
         }
         let zai: Vec<Zai> = mats.iter().map(|m| Zai { rgb: m.rgb, thin: m.sukeru != 0, line: m.line, hikaru: m.hikaru, katana: m.katana }).collect();
         let set = Set { haba, kuro, kyojaku, taihi, suji, view: world, enkin: arasa, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up, kijun };
-        let (cut, kijun) = hori(&v, men, &key, |k| k >= OBJ && k < KASUMI, ki, inn, &zai, &hikari, &bar, &strokes, &set);
+        let (mut cut, kijun) = hori(&v, men, &key, |k| k >= OBJ && k < KASUMI, ki, inn, &zai, &hikari, &bar, &strokes, &set);
+        for (m, k) in nami.iter().enumerate().filter_map(|(m, k)| Some((m, k.as_ref()?))) {
+            let mizu = |i: usize| (mat[i] as usize == m && face[i] != u32::MAX).then(|| sekai(crate::kage::point(&v, i), 1.0));
+            let ban = k.horu(&v, mizu, false);
+            for i in 0..w * h {
+                cut[i] = cut[i].min(1.0 - ban.shiroi[i]).max(ban.sen[i]);
+            }
+        }
         let mut block = [Block { ink: vec![1.0; w * h], cut }];
         if f12 {
             println!("kijun {}", kijun.map(|k| k.to_string()).join(" "));
@@ -792,6 +833,27 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
 
     let plan = BlenderPlan { v: &v, mat, dark, shadow: shade, bar: &bar, mats: &mats, set, span, auto, boka, ground, sky, line, power, near, kasumi };
     let mut blocks = carve(&plan, &strokes, &v, flags & 1 != 0, power);
+    for (m, k) in nami.iter().enumerate().filter_map(|(m, k)| Some((m, k.as_ref()?))) {
+        let mizu = |i: usize| (plan.mat[i] as usize == m && face[i] != u32::MAX).then(|| sekai(crate::kage::point(&v, i), 1.0));
+        let ban = k.horu(&v, mizu, true);
+        // もともと濃い藍で摺る水では、線が見えなくなるので主版に彫る
+        let fukai = plan.set[m][0] >> (KOI - 1) & 1 == 1;
+        for i in 0..w * h {
+            if ban.tani[i] > 0.0 && !fukai {
+                let b = &mut blocks[KOI];
+                b.ink[i] = lerp(0.5, b.ink[i].max(0.5), b.cut[i]);
+                b.cut[i] = b.cut[i].max(ban.tani[i]);
+            }
+            for b in &mut blocks[1..] {
+                b.cut[i] = b.cut[i].min(1.0 - ban.shiroi[i]);
+            }
+            if ban.sen[i] > 0.0 {
+                let b = &mut blocks[if fukai { KEY } else { KOI }];
+                b.ink[i] = b.ink[i].max(ban.sen[i]);
+                b.cut[i] = b.cut[i].max(ban.sen[i]);
+            }
+        }
+    }
     if sen > 0.0 {
         let of = |t: usize| -> [V3; 3] { std::array::from_fn(|k| move_(pt(pos, t * 9 + k * 3))) };
         let norm = |t: usize| -> [V3; 3] { std::array::from_fn(|k| turn(pt(nor, t * 9 + k * 3))) };

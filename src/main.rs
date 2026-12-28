@@ -14,6 +14,7 @@ mod ink;
 mod kage;
 mod kasumi;
 mod math;
+mod nami;
 mod scene;
 mod shiro;
 mod suri;

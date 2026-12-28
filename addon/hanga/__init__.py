@@ -199,6 +199,15 @@ class HangaMaterial(bpy.types.PropertyGroup):
         ],
         default="AUTO",
     )
+    nami: BoolProperty(name="波を彫る", description="水面の素材に使う。波の高さに沿って流れる線を彫り、線の片側を紙の白で残す。水面には、波の形の付いたメッシュを使う", default=False)
+    nami_kan: FloatProperty(
+        name="線の間隔",
+        description="線 1 本ごとの高さの差。0 なら、波の高さから自動で決める。動画では、0 より大きい値にすると、途中で線がずれない",
+        default=0.0, min=0.0, soft_max=1.0, precision=3, subtype="DISTANCE",
+    )
+    nami_futosa: FloatProperty(name="線の太さ", description="波の線の太さ。0 なら線を彫らない", default=1.0, min=0.0, max=4.0, soft_max=2.0)
+    nami_tani: FloatProperty(name="谷の藍", description="波の谷を、濃い藍の面にする広さ", default=0.33, min=0.0, max=1.0)
+    nami_itadaki: FloatProperty(name="頂の白", description="波の山の上を、紙の白で残す広さ", default=0.10, min=0.0, max=1.0)
 
 
 def shape_changed(_self, _context):
@@ -278,7 +287,7 @@ SWAP = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], np.fl
 def material_bytes(m):
     """素材 1 つ分。m は評価後の素材か None"""
     if m is None:
-        return struct.pack("<3f7IfI", 0.8, 0.8, 0.8, 1, 0, 1, 1, 3, 0, 3, 0.0, 0)
+        return struct.pack("<3f7IfII4f", 0.8, 0.8, 0.8, 1, 0, 1, 1, 3, 0, 3, 0.0, 0, 0, 0.0, 0.0, 0.0, 0.0)
     return struct.pack("<3f", *base_color(m)) + plate_bytes(m.original)
 
 
@@ -288,7 +297,8 @@ def plate_bytes(m):
     # 自動では、光を通す素材（半透明 BSDF）のうち、平らで広い物だけを透かす
     thin = m.node_tree and any(n.type == "BSDF_TRANSLUCENT" for n in m.node_tree.nodes)
     sukeru = {"AUTO": 2 if thin else 0, "ON": 1, "OFF": 0}[h.sukeru]
-    return struct.pack("<7IfI", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi], sukeru, HORISEN_NO[h.horisen], glow(m), KATANA_NO[h.katana])
+    nami = struct.pack("<I4f", h.nami, h.nami_kan, h.nami_futosa, h.nami_tani, h.nami_itadaki)
+    return struct.pack("<7IfI", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi], sukeru, HORISEN_NO[h.horisen], glow(m), KATANA_NO[h.katana]) + nami
 
 
 def luminance(c):
@@ -1079,6 +1089,7 @@ class HANGA_PT_material(Panel, bpy.types.Panel):
         if s.sakufu == "SHIRO":
             for p in ("katana", "horisen", "line", "sukeru"):
                 c.prop(h, p)
+            self.draw_nami(c, h, ("nami_kan", "nami_futosa"))
             return
         c.prop(h, "auto")
         if not h.auto:
@@ -1091,6 +1102,14 @@ class HANGA_PT_material(Panel, bpy.types.Panel):
         c.prop(h, "bokashi")
         c.prop(h, "sukeru")
         c.prop(h, "horisen")
+        self.draw_nami(c, h, ("nami_kan", "nami_futosa", "nami_tani", "nami_itadaki"))
+
+    @staticmethod
+    def draw_nami(c, h, names):
+        c.prop(h, "nami")
+        if h.nami:
+            for p in names:
+                c.prop(h, p)
 
 
 class HANGA_PT_object(Panel, bpy.types.Panel):

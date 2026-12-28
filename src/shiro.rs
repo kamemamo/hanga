@@ -163,6 +163,8 @@ pub struct Men {
     /// 刀を沿わせる向き。None なら光の向きに沿わせる
     pub a: Option<V3>,
     pub mat: u32,
+    /// 波を彫る水面なら、谷 0 から山 1 の高さと、それを明るさに効かせる強さ
+    pub yama: Option<(f32, f32)>,
 }
 
 pub struct Zai {
@@ -417,6 +419,7 @@ pub fn hori(
         /// 刀の向きの長さが、紙の上で何分の 1 に縮んで見えるか
         chijimi: f32,
         flat: bool,
+        yama: Option<(f32, f32)>,
     }
     let masu: Vec<Masu> = (0..gw * gh)
         .into_par_iter()
@@ -431,7 +434,7 @@ pub fn hori(
                 // 日や月があれば、いちばん近いものから放射状に彫る
                 let from = hoshi.iter().map(|c| (x - c.0, y - c.1)).min_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
                 let d = from.filter(|d| part == SORA && d.0.hypot(d.1) > 0.1).map_or((1.0 / l, a / l), |d| (d.0 / d.0.hypot(d.1), d.1 / d.0.hypot(d.1)));
-                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d, l: (0.0, 0.0), part: if part < KASUMI { KASUMI } else { part }, katana: 2, dist: 0.0, p: V3::default(), q: V3::default(), chijimi: 1.0, flat: false };
+                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d, l: (0.0, 0.0), part: if part < KASUMI { KASUMI } else { part }, katana: 2, dist: 0.0, p: V3::default(), q: V3::default(), chijimi: 1.0, flat: false, yama: None };
             };
             let z = &zai[m.mat as usize];
             let eye = if v.cam.persp { m.p.unit() } else { v3(0.0, 1.0, 0.0) };
@@ -527,7 +530,7 @@ pub fn hori(
                 ((s.0 / l, s.1 / l), l / c_.fx / if c_.persp { m.p.y.max(1e-6) } else { 1.0 })
             };
             let (d_, chijimi) = kami(d);
-            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: d_, l: kami(best.1).0, part, katana, dist: v.dist(i), p: world(m.p, 1.0), q: world(d, 0.0), chijimi, flat: !z.thin && z.hikaru <= 0.0 && !fine(part) }
+            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: d_, l: kami(best.1).0, part, katana, dist: v.dist(i), p: world(m.p, 1.0), q: world(d, 0.0), chijimi, flat: !z.thin && z.hikaru <= 0.0 && !fine(part), yama: m.yama }
         })
         .collect();
 
@@ -582,7 +585,11 @@ pub fn hori(
                     t.clamp(0.0, lerp(1.0, 0.93, set.suji.min(1.0) * smooth(0.05, 0.3, far)))
                 })
             }
-            _ => level(rate(m) / white, g),
+            _ => {
+                let t = level(rate(m) / white, g);
+                // 波の山を明るく、谷を暗くする
+                m.yama.map_or(t, |(y, k)| lerp(t, smooth(0.15, 0.85, y), k))
+            }
         })
         .collect();
     let mut tone = tone;
