@@ -199,7 +199,7 @@ const KATANA: [Katana; 8] = [
     Katana { gap: 1.4, long: 0.85, wide: (0.12, 1.42) },
     Katana { gap: 0.92, long: 1.0, wide: (0.42, 1.10) },
     Katana { gap: 0.86, long: 0.8, wide: (0.18, 1.36) },
-    Katana { gap: 0.62, long: 1.0, wide: (0.40, 1.30) },
+    Katana { gap: 0.66, long: 1.0, wide: (0.40, 1.30) },
     Katana { gap: 0.62, long: 1.0, wide: (0.34, 1.20) },
 ];
 impl Katana {
@@ -263,6 +263,9 @@ const SHIRO: f32 = 0.90;
 const DARK: f32 = 0.07;
 /// これより明るい所は、先に広くさらって、細い山だけを残す
 const SARAU: f32 = 0.56;
+
+/// さらった所に残った島を、まわりと同じに彫る広さ（mm²）の上限
+const SHIMA: f32 = 400.0;
 
 /// 流れの向きのすきまを、横の間隔の何分の 1 まで詰めるか
 const TSUME: f32 = 1.9;
@@ -693,7 +696,9 @@ pub fn hori(
                         return (set.suji * k * near * (0.75 + (ray - 0.5) * 2.2 * (-far * 0.35).exp())).clamp(t, 1.0);
                     }
                     // 明るい空では、暗い帯を挟まないと筋が見えない。帯は日から離れるほど濃くする
-                    let band = lerp(-1.0, 1.0, smooth(0.36, 0.60, ray));
+                    // 日に近いほど帯を狭めて、くさびの形に尖らせる。同じ幅のまま止めると、端が丸く、筆で塗ったように見える
+                    let hosoku = 0.30 * (-far * 1.1).exp();
+                    let band = lerp(-1.0, 1.0, smooth(0.36 - hosoku, 0.60 - hosoku, ray));
                     let mid = lerp(t, t.min(0.60), set.suji.min(1.0));
                     let u = mid + set.suji * (near * 0.50 + band * 0.46 * smooth(0.0, 0.5, far) * (-far * 0.12).exp());
                     // 白く抜くのは日のまわりだけで、ほかには細い山を残す
@@ -946,6 +951,8 @@ pub fn hori(
             }
             let back = if me == SORA { 0.0 } else { inv[g] };
             let d = near(g, r as i32)
+                // 明るい空の日は、まわりを暗くしなくても、境の線で立つ。暗くすると、黒い輪がはまって見える
+                .filter(|&(_, j)| !(me == SORA && set.sky != 3 && masu[j].glow > 0.0 && tone[g] > 0.4))
                 .filter(|&(_, j)| masu[j].part != me && masu[j].part < KASUMI && inv[j] > back * 1.25 + 1e-9)
                 // 暗い物の後ろが明るければ、縁を残さなくても前後が分かれる
                 // 杭や電柱のような細い物も、後ろが明るければ黒い線で立つ。縁を残すと、杭のまわりに黒い塊が付く
@@ -981,7 +988,8 @@ pub fn hori(
     // 手前の物は荒く、奥の物は細かく彫る
     let size: Vec<f32> = masu
         .iter()
-        .map(|m| KATANA[m.katana].gap * if m.part < KASUMI && v.cam.persp { (half / m.dist.max(1e-6)).powf(0.45 * set.enkin).clamp(0.7, 1.7) } else { 1.0 })
+        // 石の突き跡は、近くの物でも大きくしない。大きいと、葉をまぶしたように見える
+        .map(|m| KATANA[m.katana].gap * if m.katana == ISHI { 1.0 } else if m.part < KASUMI && v.cam.persp { (half / m.dist.max(1e-6)).powf(0.45 * set.enkin).clamp(0.7, 1.7) } else { 1.0 })
         .collect();
     let gap = |t: f32, g: usize| set.haba * ppm * size[g] * lerp(1.22, 0.96, smooth(0.05, 0.8, t)) * lerp(1.0, 1.25, smooth(0.8, 1.0, t));
     let cell = set.haba * ppm * 1.35 * size.iter().copied().fold(0.5, f32::max);
@@ -1026,6 +1034,10 @@ pub fn hori(
     drop_specks(&mut a, gw, &nada.iter().map(|&t| (t > SARAU + 0.10) as u8 as f32).collect::<Vec<_>>(), usize::MAX);
     let mut b: Vec<f32> = a.iter().map(|a| 1.0 - a).collect();
     drop_specks(&mut b, gw, &(0..gw * gh).map(|g| !dekiru(g) as u8 as f32).collect::<Vec<_>>(), least);
+    // さらった所に囲まれた島のうち、物の面の、影ほど暗くないものは、短くて刀の跡が入らず、黒いしみになって残る。まわりの線を太らせて、そのまま通す
+    let mae = b.clone();
+    drop_specks(&mut b, gw, &(0..gw * gh).map(|g| (!masu[g].flat || nada[g] < SARAU - 0.20) as u8 as f32).collect::<Vec<_>>(), (SHIMA * (ppm / step as f32).powi(2)) as usize);
+    let shima: Vec<bool> = mae.iter().zip(&b).map(|(a, b)| a > b).collect();
     // 影と影の間の細い明るい帯は、刀の向きと交わると、短い跡が縫い目のように並ぶので、ひと続きにさらう
     // 垣根のすきまのような小さな所まで拾うと、かえって散らかるので、ならしてから、広さのある帯だけにする
     // 影かどうかは、同じ面の中だけで見る。手前の暗い柱まで影に数えると、柱の両脇の地面に白い塊ができる
@@ -1187,7 +1199,7 @@ pub fn hori(
             let long = KATANA[no_].long * size[g] / KATANA[no_].gap;
             // 紙と細かい葉は 1 本ずつ、ほかの面は、端まで通る列にする
             let hitotsu = matches!(no_, 3 | HA | ISHI | HARI) || part < SORA && fine(part);
-            let nagasa = |r: f32| if no_ == HA { lerp(2.6, 5.0, r) } else if no_ == HARI { lerp(3.0, 7.0, r) } else if no_ == ISHI { lerp(0.9, 2.1, r) } else if no_ == 3 { lerp(6.0, 24.0, r) } else { lerp(10.0, 46.0, r) * lerp(1.7, 1.0, smooth(0.2, 0.7, t)) } * unit * long * lerp(0.6, 1.0, t) * ppm;
+            let nagasa = |r: f32| if no_ == HA { lerp(2.6, 5.0, r) } else if no_ == HARI { lerp(3.0, 7.0, r) } else if no_ == ISHI { lerp(0.9, 1.7, r) } else if no_ == 3 { lerp(6.0, 24.0, r) } else { lerp(10.0, 46.0, r) * lerp(1.7, 1.0, smooth(0.2, 0.7, t)) } * unit * long * lerp(0.6, 1.0, t) * ppm;
             let long = if hitotsu { nagasa(hash(i, j, 64)) } else { hashi };
             let run = |sign: f32, long: f32| nagare(q, sign, long, &|r, n| tone[n] >= DARK * 0.8 && clear(&drawn, r.0, r.1, part, gap(tone[n], n) * if hitotsu { 0.72 } else { lerp(0.45, 0.72, smooth(0.55, 0.8, tone[n])) }));
             let k = lerp(0.3, 0.7, hash(i, j, 65));
@@ -1318,7 +1330,7 @@ pub fn hori(
                 if tone[n] >= shiroi(n) {
                     nokori.set(nokori.get() - 1.0);
                 }
-                nada[n] > SARAU - 0.05 && nokori.get() >= 0.0 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6)
+                (nada[n] > SARAU - 0.05 || shima[n]) && nokori.get() >= 0.0 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6)
             };
             nobasu(0);
             let mut line: Vec<(f32, f32)> = nagare(q, -1.0, hashi, &ok).into_iter().rev().collect();
@@ -1388,7 +1400,10 @@ pub fn hori(
                 }
                 let m = far(i, -dx, -dy).max(far(j, dx, dy));
                 if m > 0.25 {
-                    o.0 = 1.0;
+                    // 明るい空の日の縁は、ひと続きの円を刀で彫るので、太さがそろわない。そろうと、そこだけ機械で引いた線に見える
+                    let (a, b) = (&masu[at(i)], &masu[at(j)]);
+                    let hi = set.sky != 3 && (a.part == SORA && b.glow > 0.0 || b.part == SORA && a.glow > 0.0);
+                    o.0 = if hi { lerp(0.75, 2.6, smooth(0.25, 0.75, noise((i % w) as f32 / ppm * 0.11, (i / w) as f32 / ppm * 0.11, 78))) } else { 1.0 };
                 } else {
                     // 光のまったく届かない所でも、前後の離れた物の形は、細い線で示す
                     let (a, b) = (v.inv[i].min(v.inv[j]), v.inv[i].max(v.inv[j]));
