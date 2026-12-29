@@ -375,18 +375,18 @@ fn circle(p: &[(f32, f32)]) -> (f32, f32, f32) {
 }
 
 /// 光る物の縁の点（物ごと）から、日や月と見なすもの（中心・半径・強さ）を選ぶ。masu は升目の大きさ。
-/// 花火や星のように、同じくらいの大きさの光がいくつもあるときは、どれも日や月ではない
-fn tsuki(rims: &[Vec<(f32, f32)>], masu: f32, karappo: &dyn Fn(usize, (f32, f32, f32)) -> bool) -> Vec<(f32, f32, f32, f32)> {
-    let maru: Vec<(f32, f32, f32)> = rims
+/// 花火や星のように、同じくらいの大きさの光がいくつもあるときは、どれも日や月ではない。hoka は、その物のほかに見える光の粒の半径
+fn tsuki(rims: &[Vec<(f32, f32)>], masu: f32, hoka: &dyn Fn(usize) -> Vec<f32>, karappo: &dyn Fn(usize, (f32, f32, f32)) -> bool) -> Vec<(f32, f32, f32, f32)> {
+    let maru: Vec<(usize, (f32, f32, f32))> = rims
         .iter()
         .enumerate()
         .map(|(k, s)| (k, s, circle(s)))
         // 縁が 1 つの円に乗らないもの（細長い火の粉）と、離れて散らばる小さな光の集まりを除く
         .filter(|&(k, _, c)| !karappo(k, c))
         .filter(|(_, s, c)| s.iter().map(|p| ((p.0 - c.0).hypot(p.1 - c.1) - c.2).abs()).sum::<f32>() / (s.len() as f32) < c.2 * 0.2 + masu * 0.5)
-        .map(|(_, _, c)| c)
+        .map(|(k, _, c)| (k, c))
         .collect();
-    let big = maru.iter().fold(0.0f32, |a, c| a.max(c.2));
+    let big = maru.iter().fold(0.0f32, |a, c| a.max(c.1.2));
     // 数えるのは、丸い物だけでなく、空に接する光の全部。たまたま丸く見えた火の粉が、少しだけ残っても、まわりの火の粉で分かる
     let haba = |s: &Vec<(f32, f32)>| {
         let (a, b) = s.iter().fold(((f32::MAX, f32::MAX), (f32::MIN, f32::MIN)), |(a, b), p| ((a.0.min(p.0), a.1.min(p.1)), (b.0.max(p.0), b.1.max(p.1))));
@@ -394,9 +394,12 @@ fn tsuki(rims: &[Vec<(f32, f32)>], masu: f32, karappo: &dyn Fn(usize, (f32, f32,
     };
     let habas: Vec<f32> = rims.iter().map(haba).collect();
     maru.into_iter()
-        .map(|(x, y, r)| {
+        .map(|(k, (x, y, r))| {
+            // 降る雪のように光の粒がいくつもあるときは、ほとんどの粒より、ずっと大きなものだけが日や月。大きさのばらつく雪の、いちばん大きな粒を月にしない
+            let tubu = hoka(k);
+            let mure = if tubu.len() >= 8 { smooth(1.8, 2.8, r / rank(tubu, 0.9)) } else { 1.0 };
             let n = habas.iter().filter(|&&h| h > r * 0.5 && h < r * 2.5).count().max(1) as f32;
-            (x, y, r, (2.0 / n).powi(2).min(1.0) * smooth(0.3, 0.5, r / big))
+            (x, y, r, (2.0 / n).powi(2).min(1.0) * smooth(0.3, 0.5, r / big) * mure)
         })
         .filter(|c| c.3 > 0.2)
         .collect()
@@ -516,7 +519,36 @@ pub fn hori(
             // ひと続きなら、三日月は残し、曲がった細い光だけを除く
             sora as f32 > naka as f32 * if nokori.is_empty() { 0.9 } else { 0.33 }
         };
-        hoshi = tsuki(&rims, step as f32 / ppm, &karappo);
+        // 空に接する光の粒ひとつずつの、物の番号と半径。物のまとまりは、小さな粒を 1 つに数えるので、粒の大きさが分からない
+        let tubu: Vec<(u32, f32)> = {
+            let hikaru = |g: usize| key[mid(g)] < KASUMI && men(mid(g)).is_some_and(|m| zai[m.mat as usize].hikaru > 0.0);
+            let mut mi: Vec<bool> = (0..gw * gh).map(hikaru).collect();
+            let mut v = vec![];
+            for s in 0..gw * gh {
+                if !std::mem::take(&mut mi[s]) {
+                    continue;
+                }
+                let (part, mut n, mut sora, mut stack) = (key[mid(s)], 0, false, vec![s]);
+                while let Some(g) = stack.pop() {
+                    n += 1;
+                    let (x, y) = (g % gw, g / gw);
+                    for (ok, j) in [(x > 0, g.wrapping_sub(1)), (x + 1 < gw, g + 1), (y > 0, g.wrapping_sub(gw)), (y + 1 < gh, g + gw)] {
+                        if ok {
+                            sora |= key[mid(j)] == SORA;
+                            if key[mid(j)] == part && std::mem::take(&mut mi[j]) {
+                                stack.push(j);
+                            }
+                        }
+                    }
+                }
+                if sora {
+                    v.push((part, (n as f32 / std::f32::consts::PI).sqrt() * step as f32 / ppm));
+                }
+            }
+            v
+        };
+        let hoka = |k: usize| tubu.iter().filter(|t| t.0 != na[k]).map(|t| t.1).collect();
+        hoshi = tsuki(&rims, step as f32 / ppm, &hoka, &karappo);
     }
     // 升目ごとに、届く光・空の開け具合・紙の上の刀の向き・区切り
     struct Masu {
@@ -1577,7 +1609,7 @@ mod tests {
     #[test]
     fn 月は少しだけ数える() {
         let maru = |x: f32, y: f32, r: f32| (0..24).map(|i| (i as f32 / 24.0 * std::f32::consts::TAU).sin_cos()).map(|(s, c)| (x + c * r, y + s * r)).collect::<Vec<_>>();
-        let kazoe = |v: &[Vec<(f32, f32)>]| tsuki(v, 0.5, &|_, _| false);
+        let kazoe = |v: &[Vec<(f32, f32)>]| tsuki(v, 0.5, &|k| v.iter().enumerate().filter(|x| x.0 != k).map(|x| circle(x.1).2).collect(), &|_, _| false);
         let tsuki1 = kazoe(&[maru(50.0, 40.0, 12.0)]);
         assert!(tsuki1.len() == 1 && tsuki1[0].3 == 1.0);
         // 小さな星が一緒にあっても、月だけを数える
@@ -1590,6 +1622,12 @@ mod tests {
         let mut hi: Vec<_> = (0..30).map(|i| (0..20).map(|k| (i as f32 * 9.0, 0.3 * k as f32)).collect()).collect();
         hi.push(maru(50.0, 40.0, 2.0));
         assert!(kazoe(&hi).is_empty());
+        // 大きさのばらつく雪では、いちばん大きな粒も月ではない。本物の月は、雪が降っていても月
+        let mut yuki: Vec<_> = (0..60).map(|i| maru(i as f32 * 8.0, 20.0, 0.6 + (i * 7 % 10) as f32 * 0.08)).collect();
+        yuki.push(maru(50.0, 40.0, 2.0));
+        assert!(kazoe(&yuki).is_empty());
+        yuki.push(maru(90.0, 60.0, 8.0));
+        assert!(kazoe(&yuki).len() == 1);
         // 細長い火の粉は、月ではない
         assert!(kazoe(&[(0..40).map(|i| (i as f32, 0.3 * i as f32)).collect()]).is_empty());
     }
