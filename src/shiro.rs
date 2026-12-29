@@ -742,7 +742,12 @@ pub fn hori(
     let inv: Vec<f32> = (0..gw * gh).map(|g| if v.cam.persp { v.inv[mid(g)] } else { 1.0 / v.dist(mid(g)).max(1e-3) }).collect();
     // 明るくさらう面は、手前の物を立てるときも、ここまでしか暗くしない。黒い帯にすると、彫り跡の端が並んで毛羽立って見えるので、
     // 残す山を太らせるだけにする。境の線は別に残る
-    let nokosu: Vec<f32> = tone.iter().zip(&masu).map(|(&t, m)| if m.part < KASUMI && m.flat { 0.63 * smooth(0.62, 0.78, t) } else { 0.0 }).collect();
+    let nokosu: Vec<f32> = tone.iter().zip(&masu).map(|(&t, m)| match m.part < KASUMI {
+        true if m.flat => 0.63 * smooth(0.62, 0.78, t),
+        // 障子紙は、桟と桟の間が黒いこぶになるので、白いままにする
+        true if m.katana == 3 && m.glow <= 0.0 => 0.86 * smooth(0.62, 0.78, t),
+        _ => 0.0,
+    }).collect();
     // 明暗の対比: 暗い物の後ろは広く明るく、明るい物の後ろは広く暗くして、形を立てる
     let tone: Vec<f32> = if set.taihi > 0.0 {
         let reach = 20.0 * ppm / step as f32;
@@ -829,12 +834,14 @@ pub fn hori(
     // 1 つの小さな影の中で、細い先だけが黒く、まん中が縞になると、墨の飛び散りに見える。細い所の多い影は、全体を黒い形で残す
     // ひと続きの影ごとに決めると、影どうしがつながった瞬間に入れ替わってアニメがちらつくので、まわりの影の細さをならして決める
     let hitokage: Vec<f32> = {
-        let kage: Vec<f32> = blur_in(&moto).iter().zip(&masu).map(|(&t, m)| if m.part < KASUMI && m.flat { smooth(0.47, 0.37, t) } else { 0.0 }).collect();
-        let hosoi: Vec<f32> = kage.iter().enumerate().map(|(g, k)| k * smooth(0.45, 0.65, hiroku(g))).collect();
+        // 中くらいの明るさの面では、光のざらつきを影と取り違えて斑点になるので、ならした明るさで見て、まわりよりはっきり暗い所だけを数える
+        let nara = blur_in(&blur_in(&moto));
+        let kage: Vec<f32> = nara.iter().zip(&masu).map(|(&t, m)| if m.part < KASUMI && m.flat { smooth(0.47, 0.37, t) } else { 0.0 }).collect();
+        let hosoi: Vec<f32> = kage.iter().enumerate().map(|(g, k)| k * smooth(0.45, 0.65, hiroku(g)) * smooth(0.12, 0.28, hiroku(g) - nara[g])).collect();
         let k = 4.0 * ppm / step as f32;
-        blur(&hosoi, gw, gh, k).iter().zip(&blur(&kage, gw, gh, k)).map(|(h, a)| if *a > 1e-3 { smooth(0.2, 0.4, h / a) } else { 0.0 }).collect()
+        blur(&hosoi, gw, gh, k).iter().zip(&blur(&kage, gw, gh, k)).zip(&kage).map(|((h, a), k)| if *a > 1e-3 { k * smooth(0.2, 0.4, h / a) } else { 0.0 }).collect()
     };
-    let tone: Vec<f32> = tone.iter().enumerate().map(|(g, &t)| if masu[g].part < KASUMI && masu[g].flat { t * (1.0 - smooth(0.55, 0.75, hiroku(g)).max(hitokage[g]) * smooth(0.5, 0.3, moto[g])) } else { t }).collect();
+    let tone: Vec<f32> = tone.iter().enumerate().map(|(g, &t)| if masu[g].part < KASUMI && masu[g].flat { t * (1.0 - (smooth(0.55, 0.75, hiroku(g)) * smooth(0.5, 0.3, moto[g])).max(hitokage[g])) } else { t }).collect();
     let tone: Vec<f32> = (0..gw * gh)
         .into_par_iter()
         .map(|g| {
@@ -848,7 +855,9 @@ pub fn hori(
                 // 暗い物の後ろが明るければ、縁を残さなくても前後が分かれる
                 // 杭や電柱のような細い物も、後ろが明るければ黒い線で立つ。縁を残すと、杭のまわりに黒い塊が付く
                 .fold(1.0f32, |d, (l, j)| {
-                    let kurai = set.taihi.min(1.0) * smooth(0.25, 0.05, tone[j]) * smooth(0.08, 0.3, tone[g]);
+                    // 日の当たる地面では、対比が弱くても残さない。残すと、壁や柱のわきに黒いこぶが並ぶ
+                    let hinata = if me < KASUMI && masu[g].flat { smooth(0.55, 0.65, moto[g]) } else { 0.0 };
+                    let kurai = set.taihi.min(1.0).max(hinata) * smooth(0.25, 0.05, tone[j]) * smooth(0.08, 0.3, tone[g]);
                     let hosoi = if bar[mid(j)] { smooth(0.55, 0.7, tone[g]) } else { 0.0 };
                     d.min((l / r).max(kurai).max(hosoi))
                 });
@@ -924,7 +933,16 @@ pub fn hori(
     drop_specks(&mut b, gw, &(0..gw * gh).map(|g| !dekiru(g) as u8 as f32).collect::<Vec<_>>(), least);
     // 影と影の間の細い明るい帯は、刀の向きと交わると、短い跡が縫い目のように並ぶので、ひと続きにさらう
     // 垣根のすきまのような小さな所まで拾うと、かえって散らかるので、ならしてから、広さのある帯だけにする
-    let hosoi: Vec<f32> = (0..gw * gh).map(|g| (dekiru(g) && masu[g].flat && moto[g] > 0.6 && hiroku(g) < 0.55) as u8 as f32).collect();
+    // 影かどうかは、同じ面の中だけで見る。手前の暗い柱まで影に数えると、柱の両脇の地面に白い塊ができる
+    let nagasa = 2.6 * ppm / step as f32;
+    let kage_no_aida = |g: usize| {
+        let (s, a) = near(g, (nagasa * 2.0) as i32).filter(|&(_, j)| masu[j].part == masu[g].part).fold((0.0, 0.0), |o, (l, j)| {
+            let k = (-0.5 * (l / nagasa).powi(2)).exp();
+            (o.0 + k * moto[j], o.1 + k)
+        });
+        s < 0.55 * a
+    };
+    let hosoi: Vec<f32> = (0..gw * gh).into_par_iter().map(|g| (dekiru(g) && masu[g].flat && moto[g] > 0.6 && hiroku(g) < 0.55 && kage_no_aida(g)) as u8 as f32).collect();
     let mut hosoi: Vec<f32> = blur_in(&blur_in(&hosoi)).iter().enumerate().map(|(g, &a)| (dekiru(g) && a > 0.5) as u8 as f32).collect();
     drop_specks(&mut hosoi, gw, &vec![0.0; gw * gh], least);
     let akarui: Vec<bool> = b.iter().zip(&hosoi).map(|(&b, &h)| b < 0.5 || h > 0.5).collect();
