@@ -951,6 +951,8 @@ pub fn hori(
     let mut ageta: Vec<f32> = tone.iter().zip(&mae).zip(&masu).map(|((t, m), c)| if c.part < KASUMI { (t - m).max(0.0) } else { 0.0 }).collect();
     // 手前の物の縁を残すかどうかは、薄くする前の明るさで決める。薄くした後で見ると、電柱の根元に黒いこぶが付く
     let usumae = tone.clone();
+    // 遠近で淡くした絵の、電線や電柱のような細い物
+    let mut hosomono: std::collections::HashMap<u32, f32> = Default::default();
     let tone: Vec<f32> = if k > 0.0 {
         // 明るい空の下でも、空の見えない部屋の中は霞まない。軒や幹の陰まで除かないように、物ごとに、いちばん開けた所で決める。葉の茂みは、奥まで外とみなす
         let soto: std::collections::HashMap<u32, f32> = parts.iter().map(|(&p, a)| (p, if set.sky == 3 || matches!(masu[a[0]].katana, HA | HARI) { 1.0 } else { smooth(0.15, 0.4, rank(a.iter().map(|&g| masu[g].open).collect(), 0.95) / sky) })).collect();
@@ -976,7 +978,7 @@ pub fn hori(
             let ushiro: Vec<Option<f32>> = (0..gw * gh)
                 .into_par_iter()
                 .map(|g| {
-                    if oku[g] <= 0.0 {
+                    if masu[g].part >= KASUMI {
                         return None;
                     }
                     let (s, n) = near(g, (HOSOI * ppm / step as f32) as i32).filter(|&(_, j)| masu[j].part != masu[g].part && inv[j] * 1.1 < inv[g]).fold((0.0, 0.0), |s, (_, j)| (s.0 + usui[j], s.1 + 1.0));
@@ -987,12 +989,13 @@ pub fn hori(
                 .iter()
                 .filter(|(_, a)| !matches!(masu[a[0]].katana, HA | HARI))
                 .map(|(&p, a)| {
-                    let u: Vec<f32> = a.iter().filter_map(|&g| ushiro[g]).collect();
+                    let u: Vec<f32> = a.iter().filter(|&&g| oku[g] > 0.0).filter_map(|&g| ushiro[g]).collect();
                     let hosoi = smooth(0.6, 0.95, u.len() as f32 / a.len() as f32);
                     // 後ろが空と茂みに分かれるなら、明るいほうに合わせる
                     (p, (hosoi, if u.is_empty() { 1.0 } else { rank(u, 0.7) - 0.35 }))
                 })
                 .collect();
+            hosomono = kagiri.keys().map(|&p| (p, smooth(0.6, 0.95, parts[&p].iter().filter(|&&g| ushiro[g].is_some()).count() as f32 / parts[&p].len() as f32))).collect();
             (0..gw * gh)
                 .map(|g| match kagiri.get(&masu[g].part) {
                     Some(&(hosoi, t)) => lerp(usui[g], usui[g].min(t.max(tone[g])), hosoi),
@@ -1045,6 +1048,8 @@ pub fn hori(
                     let hinata = if me < KASUMI && masu[g].flat { smooth(0.55, 0.65, moto[g]) } else { 0.0 };
                     let kurai = set.taihi.min(1.0).max(hinata) * smooth(0.25, 0.05, usumae[j].min(tone[j])) * smooth(0.08, 0.3, tone[g]);
                     let hosoi = if bar[mid(j)] { smooth(0.55, 0.7, tone[g]) } else { 0.0 };
+                    // 淡い山の前の電線も、後ろより暗く残してあるので、それだけで立つ。縁を残すと、電線よりずっと太い黒い帯になる
+                    let hosoi = hosoi.max(hosomono.get(&masu[j].part).map_or(0.0, |k| k * smooth(0.12, 0.28, tone[g] - tone[j])));
                     d.min((l / r).max(kurai).max(hosoi))
                 });
             // 明るい空では、境だけを細く残す
