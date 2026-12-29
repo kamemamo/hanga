@@ -740,6 +740,9 @@ pub fn hori(
     // 手前の物のすぐ後ろは暗く残して、輪郭線なしで前後を分ける
     let r = (2.2 * ppm / step as f32).max(1.0);
     let inv: Vec<f32> = (0..gw * gh).map(|g| if v.cam.persp { v.inv[mid(g)] } else { 1.0 / v.dist(mid(g)).max(1e-3) }).collect();
+    // 明るくさらう面は、手前の物を立てるときも、ここまでしか暗くしない。黒い帯にすると、彫り跡の端が並んで毛羽立って見えるので、
+    // 残す山を太らせるだけにする。境の線は別に残る
+    let nokosu: Vec<f32> = tone.iter().zip(&masu).map(|(&t, m)| if m.part < KASUMI && m.flat { 0.63 * smooth(0.62, 0.78, t) } else { 0.0 }).collect();
     // 明暗の対比: 暗い物の後ろは広く明るく、明るい物の後ろは広く暗くして、形を立てる
     let tone: Vec<f32> = if set.taihi > 0.0 {
         let reach = 20.0 * ppm / step as f32;
@@ -784,7 +787,8 @@ pub fn hori(
         blur_in(&shift)
             .iter()
             .zip(&tone)
-            .map(|(d, t)| (t + d).clamp(0.0, 1.0))
+            .zip(&nokosu)
+            .map(|((d, t), &k)| (t + d).clamp(k, 1.0))
             .collect()
     } else {
         tone
@@ -822,7 +826,15 @@ pub fn hori(
         let (s, a) = (blur(&s, gw, gh, k), blur(&a, gw, gh, k));
         move |g: usize| if a[g] > 1e-3 { s[g] / a[g] } else { 0.0 }
     };
-    let tone: Vec<f32> = tone.iter().enumerate().map(|(g, &t)| if masu[g].part < KASUMI && masu[g].flat { t * (1.0 - smooth(0.55, 0.75, hiroku(g)) * smooth(0.5, 0.3, moto[g])) } else { t }).collect();
+    // 1 つの小さな影の中で、細い先だけが黒く、まん中が縞になると、墨の飛び散りに見える。細い所の多い影は、全体を黒い形で残す
+    // ひと続きの影ごとに決めると、影どうしがつながった瞬間に入れ替わってアニメがちらつくので、まわりの影の細さをならして決める
+    let hitokage: Vec<f32> = {
+        let kage: Vec<f32> = blur_in(&moto).iter().zip(&masu).map(|(&t, m)| if m.part < KASUMI && m.flat { smooth(0.47, 0.37, t) } else { 0.0 }).collect();
+        let hosoi: Vec<f32> = kage.iter().enumerate().map(|(g, k)| k * smooth(0.45, 0.65, hiroku(g))).collect();
+        let k = 4.0 * ppm / step as f32;
+        blur(&hosoi, gw, gh, k).iter().zip(&blur(&kage, gw, gh, k)).map(|(h, a)| if *a > 1e-3 { smooth(0.2, 0.4, h / a) } else { 0.0 }).collect()
+    };
+    let tone: Vec<f32> = tone.iter().enumerate().map(|(g, &t)| if masu[g].part < KASUMI && masu[g].flat { t * (1.0 - smooth(0.55, 0.75, hiroku(g)).max(hitokage[g]) * smooth(0.5, 0.3, moto[g])) } else { t }).collect();
     let tone: Vec<f32> = (0..gw * gh)
         .into_par_iter()
         .map(|g| {
@@ -841,7 +853,7 @@ pub fn hori(
                     d.min((l / r).max(kurai).max(hosoi))
                 });
             // 明るい空では、境だけを細く残す
-            tone[g] * smooth(0.15, 1.0, if me == SORA && set.sky == 2 { (d * 2.5).min(1.0) } else { d })
+            (tone[g] * smooth(0.15, 1.0, if me == SORA && set.sky == 2 { (d * 2.5).min(1.0) } else { d })).max(nokosu[g].min(tone[g]))
         })
         .collect();
 
