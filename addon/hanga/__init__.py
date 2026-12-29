@@ -79,7 +79,7 @@ class HangaScene(bpy.types.PropertyGroup):
     kyojaku: FloatProperty(name="強弱", description="広い面に、彫り残した黒と、さらった白のまとまりを作る強さ。屋根や山のように傾いた面では、弱く付ける。0 なら同じ調子で彫る", default=0.7, min=0.0, max=1.5)
     taihi: FloatProperty(name="明暗の対比", description="暗い物の後ろを明るく、明るい物の後ろを暗く彫って、形を立てる強さ", default=0.7, min=0.0, max=1.0)
     suji: FloatProperty(name="光の筋", description="空に見える日や月（自分で光る素材）から、放射状に彫る強さ。空が「紙のまま」では効かない", default=0.7, min=0.0, max=1.0)
-    arasa: FloatProperty(name="手前の荒さ", description="手前の物を大きな刀で荒く、奥の物を細かく淡く彫る強さ。0 なら、どこも同じ", default=0.7, min=0.0, max=2.0)
+    arasa: FloatProperty(name="手前の荒さ", description="手前の物を大きな刀で荒く、奥の物を細かく彫る強さ。明るい空の下では奥ほど淡く、夜は奥ほど闇に沈める。0 なら、どこも同じ", default=0.7, min=0.0, max=2.0)
     recipe: EnumProperty(
         name="摺り",
         description="版ごとの絵具の組み合わせ。選ぶと、下の絵具と濃さが入れ替わる",
