@@ -55,6 +55,8 @@ struct Material {
     hikaru: f32,
     /// 白黒の木版で使う刀。0 自動、1 丸刀、2 三角刀、3 平刀
     katana: u32,
+    /// 白黒の木版の質感。0 線、1 葉、2 木肌、3 石、4 針葉
+    shitsu: u32,
     /// 波を彫る水面
     nami: Option<crate::nami::Set>,
 }
@@ -371,7 +373,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     for _ in 0..r.u()? {
         let rgb = r.fs()?;
         let (auto, mask, line, shade, bokashi, sukeru, horisen) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
-        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen, hikaru: r.f()?, katana: r.u()?, nami: None });
+        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen, hikaru: r.f()?, katana: r.u()?, shitsu: r.u()?, nami: None });
         let (on, [kan, futosa, tani, itadaki]) = (r.u()? == 1, r.fs()?);
         mats.last_mut().unwrap().nami = on.then_some(crate::nami::Set { kan, futosa, tani, itadaki });
     }
@@ -685,7 +687,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             .collect();
         // 霞は、紙の地を残すだけの、線のない面
         let no = mats.len() as u32;
-        mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0, hikaru: 0.0, katana: 0, nami: None });
+        mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0, hikaru: 0.0, katana: 0, shitsu: 0, nami: None });
         set.push([0, 0]);
         span.push((0.0, hmm));
         auto.push(Boka::Off);
@@ -803,7 +805,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         if hikari.is_empty() {
             hikari.push(Hikari { kind: 1, p: light, n: -light, e: 1.0, r: 0.01, cos: (0.0, 0.0) });
         }
-        let zai: Vec<Zai> = mats.iter().map(|m| Zai { rgb: m.rgb, thin: m.sukeru != 0, line: m.line, hikaru: m.hikaru, katana: m.katana }).collect();
+        let zai: Vec<Zai> = mats.iter().map(|m| Zai { rgb: m.rgb, thin: m.sukeru != 0, line: m.line, hikaru: m.hikaru, katana: m.katana, shitsu: m.shitsu }).collect();
         let set = Set { haba, kuro, kyojaku, taihi, suji, view: world, enkin: arasa, kage: kage_no, sky, draft: flags & 2 != 0, frame: flags & 1 != 0, up, kijun };
         let (mut cut, kijun) = hori(&v, men, &key, |k| k >= OBJ && k < KASUMI, ki, inn, &zai, &hikari, &bar, &strokes, &set);
         for (m, k) in nami.iter().enumerate().filter_map(|(m, k)| Some((m, k.as_ref()?))) {

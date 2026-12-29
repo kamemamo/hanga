@@ -51,6 +51,7 @@ RECIPES = {
 SKY_NO = {"PAPER": 0, "YUU": 1, "HIRU": 2, "YORU": 3}
 BOKASHI_NO = {"NONE": 0, "TOP": 1, "BOTTOM": 2, "AUTO": 3}
 KATANA_NO = {"AUTO": 0, "MARU": 1, "SANKAKU": 2, "HIRA": 3}
+SHITSU_NO = {"SEN": 0, "HA": 1, "KIHADA": 2, "ISHI": 3, "HARIBA": 4}
 HORISEN_NO = {"NONE": 0, "ALONG": 1, "AROUND": 2, "AUTO": 3}
 
 
@@ -199,6 +200,18 @@ class HangaMaterial(bpy.types.PropertyGroup):
         ],
         default="AUTO",
     )
+    shitsukan: EnumProperty(
+        name="質感",
+        description="白黒の木版で、何でできているかを彫り跡で見せる。「線」のほかを選ぶと、「刀」は使わない",
+        items=[
+            ("SEN", "線", "面の流れに沿う線で彫る"),
+            ("HA", "葉", "茂った木の葉。小さな葉の形の彫り跡を、枝のかたまりごとに開いて並べる"),
+            ("HARIBA", "針葉", "杉や松の葉。細く鋭い彫り跡を、枝先へ垂らして並べる"),
+            ("KIHADA", "木肌", "木の幹。縦に割れた皮を彫り残す"),
+            ("ISHI", "石", "石や岩。ノミで突いたような、ごく短い彫り跡を散らす"),
+        ],
+        default="SEN",
+    )
     nami: BoolProperty(name="波を彫る", description="水面の素材に使う。波の高さに沿って流れる線を彫り、線の片側を紙の白で残す。水面には、波の形の付いたメッシュを使う", default=False)
     nami_kan: FloatProperty(
         name="線の間隔",
@@ -287,7 +300,7 @@ SWAP = np.array([[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], np.fl
 def material_bytes(m):
     """素材 1 つ分。m は評価後の素材か None"""
     if m is None:
-        return struct.pack("<3f7IfII4f", 0.8, 0.8, 0.8, 1, 0, 1, 1, 3, 0, 3, 0.0, 0, 0, 0.0, 0.0, 0.0, 0.0)
+        return struct.pack("<3f7If3I4f", 0.8, 0.8, 0.8, 1, 0, 1, 1, 3, 0, 3, 0.0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0)
     return struct.pack("<3f", *base_color(m)) + plate_bytes(m.original)
 
 
@@ -298,7 +311,7 @@ def plate_bytes(m):
     thin = m.node_tree and any(n.type == "BSDF_TRANSLUCENT" for n in m.node_tree.nodes)
     sukeru = {"AUTO": 2 if thin else 0, "ON": 1, "OFF": 0}[h.sukeru]
     nami = struct.pack("<I4f", h.nami, h.nami_kan, h.nami_futosa, h.nami_tani, h.nami_itadaki)
-    return struct.pack("<7IfI", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi], sukeru, HORISEN_NO[h.horisen], glow(m), KATANA_NO[h.katana]) + nami
+    return struct.pack("<7If2I", h.auto, mask, h.line, h.shade, BOKASHI_NO[h.bokashi], sukeru, HORISEN_NO[h.horisen], glow(m), KATANA_NO[h.katana], SHITSU_NO[h.shitsukan]) + nami
 
 
 def luminance(c):
@@ -1087,7 +1100,7 @@ class HANGA_PT_material(Panel, bpy.types.Panel):
         else:
             c.prop(m, "diffuse_color", text="色")
         if s.sakufu == "SHIRO":
-            for p in ("katana", "horisen", "line", "sukeru"):
+            for p in ("shitsukan", "katana", "horisen", "line", "sukeru"):
                 c.prop(h, p)
             self.draw_nami(c, h, ("nami_kan", "nami_futosa"))
             return
