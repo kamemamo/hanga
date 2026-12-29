@@ -256,6 +256,37 @@ pub struct Geometry {
     ki: Option<crate::shiro::Ki>,
 }
 
+/// まとめた面の跡 ato の奥行きを、まとめた先の面でつなぐ。奥行きの逆数は、平らな面なら画面の上でまっすぐ変わるので、
+/// 縦と横それぞれで、両側の値の間を直線で結ぶ
+fn umeru(ato: &[bool], label: &[u32], w: usize, inv: &mut [f32]) {
+    let h = ato.len() / w;
+    // i から d の向きに進み、跡を抜けた先が同じ面なら、その画素と歩数
+    let saki = |i: usize, dx: isize, dy: isize| {
+        let (mut x, mut y, mut n) = ((i % w) as isize, (i / w) as isize, 0);
+        loop {
+            (x, y, n) = (x + dx, y + dy, n + 1);
+            if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
+                return None;
+            }
+            let j = y as usize * w + x as usize;
+            if label[j] != label[i] {
+                return None;
+            }
+            if !ato[j] {
+                return Some((j, n as f32));
+            }
+        }
+    };
+    for i in (0..ato.len()).filter(|&i| ato[i]) {
+        let (l, r, u, d) = (saki(i, -1, 0), saki(i, 1, 0), saki(i, 0, -1), saki(i, 0, 1));
+        let naka: Vec<((usize, f32), (usize, f32))> = [(l, r), (u, d)].into_iter().filter_map(|(a, b)| a.zip(b)).collect();
+        let Some((j, _)) = [l, r, u, d].into_iter().flatten().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+            continue;
+        };
+        inv[i] = if naka.is_empty() { inv[j] } else { naka.iter().map(|&((p, m), (q, n))| (inv[p] * n + inv[q] * m) / (m + n)).sum::<f32>() / naka.len() as f32 };
+    }
+}
+
 fn pt(a: &[u32], i: usize) -> V3 {
     v3(f32::from_bits(a[i]), f32::from_bits(a[i + 1]), f32::from_bits(a[i + 2]))
 }
@@ -541,9 +572,13 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     for i in 0..w * h {
         owner.entry(old[i]).or_insert((mat[i], obj[i]));
     }
+    // ほかの物の前にあった、輪郭を彫らない小さな物（雪の粒など）の跡
+    let mut ato = vec![false; w * h];
     for i in 0..w * h {
         if v.label[i] != old[i] {
-            (mat[i], obj[i]) = owner[&v.label[i]];
+            let o = owner[&v.label[i]];
+            ato[i] = !shiro && mat[i] != u32::MAX && !mats[mat[i] as usize].line && obj[i] != o.1;
+            (mat[i], obj[i]) = o;
         }
     }
     // 輪郭を彫れないほど細い物は、色を隣に譲って、墨の線にする
@@ -618,6 +653,8 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     ds.sort_by(f32::total_cmp);
     // 透視では手前寄りの物の距離、平行投影では写っている幅
     let near = if persp { ds.get(ds.len() / 5).copied().unwrap_or(1.0) } else { w as f32 / cam.fx };
+    // 小さな物の跡の奥行きが元のままだと、まとめた先の物の輪郭がそこに彫られて、黒い点になる
+    umeru(&ato, &v.label, w, &mut v.inv);
 
     // 自動のぼかし: 上を向いた広い面は地面、遠くの広い物は山とみなす。紙の白で残した地面は、青くなるのでぼかさない
     let mut sum = vec![(0.0f32, 0.0f32); mats.len()];
@@ -1148,6 +1185,17 @@ fn object_parts(pos: &[u32], tm: &[u32], crease: f32) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 小さな粒の跡は後ろの面でつなぐ() {
+        // 傾いた面（画面の上でまっすぐ変わる）の前に、手前の粒があった
+        let w = 12;
+        let men = |i: usize| 1.0 + (i % w) as f32 * 0.05 + (i / w) as f32 * 0.2;
+        let ato: Vec<bool> = (0..w * w).map(|i| (4..8).contains(&(i % w)) && (5..9).contains(&(i / w))).collect();
+        let mut inv: Vec<f32> = (0..w * w).map(|i| if ato[i] { 9.0 } else { men(i) }).collect();
+        umeru(&ato, &vec![1; w * w], w, &mut inv);
+        assert!((0..w * w).all(|i| (inv[i] - men(i)).abs() < 1e-5));
+    }
 
     #[test]
     fn plates_reproduce_their_own_color() {
