@@ -404,7 +404,9 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     for _ in 0..r.u()? {
         let rgb = r.fs()?;
         let (auto, mask, line, shade, bokashi, sukeru, horisen) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
-        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade: shade == 1, bokashi, sukeru, horisen, hikaru: r.f()?, katana: r.u()?, shitsu: r.u()?, nami: None });
+        let hikaru = r.f()?;
+        let shade = shade == 1 && !terasu(rgb, hikaru);
+        mats.push(Material { rgb, plates: (auto == 0).then_some(mask & 15), line: line == 1, shade, bokashi, sukeru, horisen, hikaru, katana: r.u()?, shitsu: r.u()?, nami: None });
         let (on, [kan, futosa, tani, itadaki]) = (r.u()? == 1, r.fs()?);
         mats.last_mut().unwrap().nami = on.then_some(crate::nami::Set { kan, futosa, tani, itadaki });
     }
@@ -628,7 +630,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         .map(|((c, a), m)| {
             // 陰は、明るい所の版に別の版を重ねたもの。Oklab では、線形で 0.45 倍が 0.766 倍になる
             let base = if m.plates.is_some() { lab(table[a as usize]) } else { c };
-            [a, if m.shade { kasane(base.map(|v| v * 0.45f32.cbrt()), a) } else { a }]
+            [a, if m.shade { kasane(base.map(|v| v * KAGE.cbrt()), a) } else { a }]
         })
         .collect();
     let bin: Vec<f32> = lit.iter().map(|&l| (l < 0.05) as u8 as f32).collect();
@@ -1054,6 +1056,15 @@ fn flow(
         .collect()
 }
 
+/// 陰の明るさ。明るい所の何倍か
+const KAGE: f32 = 0.45;
+
+/// 日や灯りのように、自分の光だけで陰の色より明るい素材か。光が当たらなくても暗くならないので、陰も影も重ねない
+fn terasu(rgb: [f32; 3], hikaru: f32) -> bool {
+    let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    hikaru > 0.0 && hikaru / std::f32::consts::PI >= KAGE * y
+}
+
 /// 落ちる影と陰を合わせた形。影を彫らないときは空
 #[allow(clippy::too_many_arguments)]
 fn shadow(v: &View, mats: &[Material], mat: &[u32], lit: &[f32], light: V3, auto: bool, nt: usize, tri: impl Fn(usize) -> [V3; 3] + Sync) -> Vec<bool> {
@@ -1195,6 +1206,17 @@ mod tests {
         let mut inv: Vec<f32> = (0..w * w).map(|i| if ato[i] { 9.0 } else { men(i) }).collect();
         umeru(&ato, &vec![1; w * w], w, &mut inv);
         assert!((0..w * w).all(|i| (inv[i] - men(i)).abs() < 1e-5));
+    }
+
+    #[test]
+    fn 自分で光る物には陰を重ねない() {
+        // 強さ k で、色と同じ色に光る素材
+        let hi = [0.85, 0.1, 0.04];
+        let f = |k: f32| terasu(hi, (0.2126 * hi[0] + 0.7152 * hi[1] + 0.0722 * hi[2]) * k * std::f32::consts::PI);
+        assert!(f(30.0) && f(1.0));
+        // 光らない物と、陰を和らげるために少しだけ光らせた物には、いつもどおり重ねる
+        assert!(!f(0.0) && !f(0.1));
+        assert!(!terasu([0.0; 3], 0.0));
     }
 
     #[test]

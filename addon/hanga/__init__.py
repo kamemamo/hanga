@@ -161,7 +161,7 @@ class HangaMaterial(bpy.types.PropertyGroup):
     auto: BoolProperty(name="色から版を選ぶ", description="素材の色にいちばん近く摺れる版の組み合わせを選ぶ", default=True)
     plates: BoolVectorProperty(name="彫る版", size=4)
     line: BoolProperty(name="輪郭を彫る", default=True)
-    shade: BoolProperty(name="陰の版を重ねる", description="サンの光と反対を向いた所に、もう 1 版重ねる", default=True)
+    shade: BoolProperty(name="陰の版を重ねる", description="サンの光と反対を向いた所に、もう 1 版重ねる。日や灯りのように自分で強く光る素材には、入れてあっても重ねない", default=True)
     bokashi: EnumProperty(
         name="ぼかし",
         items=[
