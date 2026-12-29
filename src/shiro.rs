@@ -285,6 +285,10 @@ const HERI: f32 = 6.0;
 /// 残した山を、白くさらった所へ抜く長さ（mm）の上限
 const NUKI: f32 = 12.0;
 
+/// 残した山を、さらった所の外の、ふつうに彫った所へはみ出させる長さ（mm）の上限。
+/// 長くはみ出すと、白い彫り跡の上に黒い山がかぶさって、関係のない所に黒い帯が出る
+const HAMI: f32 = 4.0;
+
 /// なめらかな陰影の向き n を、実際の面 g から離れすぎないように抑える。
 /// 山や屋根の尖った頂点では n が真上を向き、横からの光が当たらないことになってしまう
 fn osaeru(n: V3, g: V3) -> V3 {
@@ -884,6 +888,7 @@ pub fn hori(
         _ => 0.0,
     }).collect();
     // 明暗の対比: 暗い物の後ろは広く明るく、明るい物の後ろは広く暗くして、形を立てる
+    let mae = tone.clone();
     let tone: Vec<f32> = if set.taihi > 0.0 {
         let reach = 20.0 * ppm / step as f32;
         let fan: Vec<(f32, i32, i32)> = (0..32 * 12)
@@ -942,6 +947,8 @@ pub fn hori(
     };
     let hiraki = masu.iter().filter(|m| m.part >= KASUMI).count() as f32 / masu.len().max(1) as f32;
     let k = if v.cam.persp { set.enkin.min(1.5) * smooth(0.02, 0.12, hiraki) } else { 0.0 };
+    // 対比で明るくした分。空は、もとから 1 つの彫り方でならしているので数えない
+    let mut ageta: Vec<f32> = tone.iter().zip(&mae).zip(&masu).map(|((t, m), c)| if c.part < KASUMI { (t - m).max(0.0) } else { 0.0 }).collect();
     // 手前の物の縁を残すかどうかは、薄くする前の明るさで決める。薄くした後で見ると、電柱の根元に黒いこぶが付く
     let usumae = tone.clone();
     let tone: Vec<f32> = if k > 0.0 {
@@ -962,6 +969,8 @@ pub fn hori(
         if set.sky == 3 {
             tone.iter().zip(&oku).map(|(t, k)| t * (1.0 - 0.4 * k)).collect()
         } else {
+            // 薄くした所では、対比の差も、その分だけ縮んでいる
+            ageta.iter_mut().zip(&oku).zip(&tone).filter(|(_, t)| **t < akarusa).for_each(|((a, k), _)| *a *= 1.0 - k);
             let usui: Vec<f32> = tone.iter().zip(&oku).map(|(&t, k)| t + (akarusa - t).max(0.0) * k).collect();
             // 電柱や杭のような細い物は、後ろの面と同じ明るさになると埋もれるので、後ろより必ず暗く残す
             let ushiro: Vec<Option<f32>> = (0..gw * gh)
@@ -1100,13 +1109,15 @@ pub fn hori(
     // 境が細かく入り組まないように、ならした明るさで分ける
     let nada = (0..if set.draft { 2 } else { 6 }).fold(tone.clone(), |a, _| blur_in(&a));
     let dekiru = |g: usize| !blank(masu[g].part) && !matches!(masu[g].katana, HA | HARI) && !(masu[g].part < SORA && fine(masu[g].part)) && tone[g] > SARAU - 0.15;
-    let mut a: Vec<f32> = (0..gw * gh).map(|g| (dekiru(g) && nada[g] > SARAU) as u8 as f32).collect();
+    // 対比で明るくしたから境を超えただけの所は、さらわずに、まわりと同じ彫り跡を太らせる。そこだけ彫り方が変わると、白い紙を切って貼ったように見える
+    let jika = (0..if set.draft { 2 } else { 6 }).fold(tone.iter().zip(&ageta).map(|(t, a)| t - a).collect::<Vec<f32>>(), |a, _| blur_in(&a));
+    let mut a: Vec<f32> = (0..gw * gh).map(|g| (dekiru(g) && nada[g] > SARAU && (ageta[g] <= 0.0 || jika[g] > SARAU)) as u8 as f32).collect();
     // 細い枝や角を丸めてから、小さな島をまわりに合わせる。影のようにはっきり暗い所は残す
     a = (0..if set.draft { 2 } else { 4 }).fold(a, |a, _| blur_in(&a)).iter().enumerate().map(|(g, &a)| (dekiru(g) && a > 0.5) as u8 as f32).collect();
     let least = (8.0 * (ppm / step as f32).powi(2)) as usize;
     drop_specks(&mut a, gw, &vec![0.0; gw * gh], least);
     // 境をわずかに超えただけの島は、まわりと明るさが変わらないのに彫り方だけが変わり、輪の跡に見えるので、さらわない
-    drop_specks(&mut a, gw, &nada.iter().map(|&t| (t > SARAU + 0.10) as u8 as f32).collect::<Vec<_>>(), usize::MAX);
+    drop_specks(&mut a, gw, &jika.iter().map(|&t| (t > SARAU + 0.10) as u8 as f32).collect::<Vec<_>>(), usize::MAX);
     let mut b: Vec<f32> = a.iter().map(|a| 1.0 - a).collect();
     drop_specks(&mut b, gw, &(0..gw * gh).map(|g| !dekiru(g) as u8 as f32).collect::<Vec<_>>(), least);
     // さらった所に囲まれた島のうち、物の面の、影ほど暗くないものは、短くて刀の跡が入らず、黒いしみになって残る。まわりの線を太らせて、そのまま通す
@@ -1316,6 +1327,9 @@ pub fn hori(
                 }
                 let id = (hash(i, j, 6000 + at) * 1e6) as i32;
                 let flip = hash(i, j, 7000 + at) < 0.12;
+                // 対比で明るくした所で終わる彫り跡は、端を細く抜かずに、手前の物の縁まで太いまま彫る。抜くと、黒い物の縁が暗くなって、形が後ろに溶ける
+                let futoi = |p: (f32, f32)| cell_at(p.0, p.1).map_or(0.0, |g| 0.9 * smooth(0.02, 0.12, ageta[g]));
+                let hashikko = [futoi(line[0]), futoi(line[n - 1])];
                 // 明るいほど深く、太い。短い彫り跡は、丸い玉に見えないように細くする
                 let most = if no_ == 3 { f32::MAX } else if no_ == ISHI { 0.8 * n as f32 * st } else if no_ == HA { 0.42 * n as f32 * st } else { 0.36 * n as f32 * st };
                 let wd: Vec<f32> = (0..n)
@@ -1324,7 +1338,7 @@ pub fn hori(
                         let u = if flip { 1.0 - u } else { u };
                         let Some(g) = cell_at(line[k].0, line[k].1) else { return 0.0 };
                         let (t, (a, b)) = (tone[g], KATANA[no_].wide);
-                        (gap(t, g) * lerp(a, b, t.powf(1.3)) * lerp(1.0, if no_ == 3 { 1.7 } else { 1.35 }, smooth(0.86, 1.0, t))).min(most) * semai[k] * Katana::shape(no_, u) * (0.86 + 0.28 * noise(u * 5.0, id as f32, 66))
+                        (gap(t, g) * lerp(a, b, t.powf(1.3)) * lerp(1.0, if no_ == 3 { 1.7 } else { 1.35 }, smooth(0.86, 1.0, t))).min(most) * semai[k] * lerp(Katana::shape(no_, u), 1.0, if k * 2 < n { hashikko[0] } else { hashikko[1] }) * (0.86 + 0.28 * noise(u * 5.0, id as f32, 66))
                     })
                     .collect();
                 // 手のゆれ
@@ -1400,12 +1414,20 @@ pub fn hori(
             let hashi = if ishi { nagasa(hash(i, j, 164)) * 0.5 } else { hashi };
             // 白くさらった所へは、長短を付けて抜く。境でそろって止めると、角の細い影が縫い目のように見える
             let nokori = std::cell::Cell::new(0.0);
-            let nobasu = |n: u32| nokori.set(hash(i, j, 166 + n) * if masu[g].katana == 3 { NUKI * 0.3 } else { NUKI } * unit * size[g] * ppm / st);
+            // さらった所の外へは、少しだけ、長短を付けてはみ出す
+            let soto = std::cell::Cell::new(0.0);
+            let nobasu = |n: u32| {
+                soto.set(hash(i, j, 168 + n) * HAMI * unit * size[g] * ppm / st);
+                nokori.set(hash(i, j, 166 + n) * if masu[g].katana == 3 { NUKI * 0.3 } else { NUKI } * unit * size[g] * ppm / st);
+            };
             let ok = |r: (f32, f32), n: usize| {
                 if tone[n] >= shiroi(n) {
                     nokori.set(nokori.get() - 1.0);
                 }
-                (nada[n] > SARAU - 0.05 || shima[n]) && nokori.get() >= 0.0 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6)
+                if !akarui[n] {
+                    soto.set(soto.get() - 1.0);
+                }
+                (nada[n] > SARAU - 0.05 || shima[n]) && soto.get() >= 0.0 && nokori.get() >= 0.0 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6)
             };
             nobasu(0);
             let mut line: Vec<(f32, f32)> = nagare(q, -1.0, hashi, &ok).into_iter().rev().collect();
