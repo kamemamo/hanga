@@ -63,16 +63,50 @@ struct Material {
 
 /// 版の組み合わせごとの、摺り上がりの色（線形の sRGB）。彫る版は摺る力では変わらないので、ふつうの力（1）で比べる
 fn combos(inks: &[Ink; N], order: &[usize; N]) -> [[f32; 3]; 16] {
-    let (t, paper) = (ToRgb::new(), washi());
-    std::array::from_fn(|m| {
-        let mut s = paper;
-        for &p in order {
-            if p != KEY && m >> (p - 1) & 1 == 1 {
-                s = std::array::from_fn(|b| lay(s[b], inks[p].k[b], inks[p].s[b], 1.0));
-            }
+    let t = ToRgb::new();
+    std::array::from_fn(|m| kasaneru(&t, inks, order, std::array::from_fn(|p| if p != KEY { (m >> (p - 1) & 1) as f32 } else { 0.0 })))
+}
+
+/// 版ごとの絵具の量 x で摺り重ねた色（線形の sRGB）
+fn kasaneru(t: &ToRgb, inks: &[Ink; N], order: &[usize; N], x: [f32; N]) -> [f32; 3] {
+    let mut s = washi();
+    for &p in order {
+        s = std::array::from_fn(|b| lay(s[b], inks[p].k[b], inks[p].s[b], x[p]));
+    }
+    t.rgb(&s)
+}
+
+/// 薄い地潰し。紙の白と、いちばん薄い色版の間には出せる色がないので、薄い色は紙の白か、濃すぎる色になってしまう。
+/// 壁のような広い面では、絵具を薄くして摺る。選ばれていた版の組み合わせ s と、目標の色 c（Oklab）、もとの明るさ l、
+/// 絵の中の広さの割合 wide から、版ごとの絵具の量を返す。ふつうに摺ればよいなら None。
+/// 肌・砂・畳のような暖かい薄い色は、紙の色で代えられるので摺らない
+fn usuku(s: u32, c: [f32; 3], l: f32, wide: f32, inks: &[Ink; N], order: &[usize; N]) -> Option<[f32; N]> {
+    // 濃い版（色版 4）は、薄くしても色版 1 と変わらないので使わない
+    if s >> (KOI - 1) & 1 == 1 || wide < 0.18 {
+        return None;
+    }
+    let t = ToRgb::new();
+    let moto: [f32; N] = std::array::from_fn(|p| if p != KEY { (s >> (p - 1) & 1) as f32 } else { 0.0 });
+    let (paper, made) = (lab(t.rgb(&washi())), lab(kasaneru(&t, inks, order, moto)));
+    let (cc, cp) = (c[1].hypot(c[2]), paper[1].hypot(paper[2]));
+    let cos = (c[1] * paper[1] + c[2] * paper[2]) / (cc * cp).max(1e-6);
+    let warm = smooth(0.5, 0.8, cos) * smooth(0.01, 0.03, cc);
+    let off = if s == 0 { smooth(0.05, 0.10, gap2(c, paper).sqrt()) } else { smooth(0.07, 0.12, c[0] - made[0]) * smooth(0.68, 0.76, l) };
+    // 広さや色の境で急に変わらないように、少しずつ近づける
+    let k = smooth(0.18, 0.32, wide) * off * (1.0 - warm);
+    if k < 0.05 {
+        return None;
+    }
+    let mut best = (f32::MAX, moto);
+    for n in 1..13u32.pow(3) {
+        let mut x = [0.0; N];
+        (x[USU], x[BENI], x[KI]) = ((n % 13) as f32 * 0.08, (n / 13 % 13) as f32 * 0.08, (n / 169) as f32 * 0.08);
+        let d = gap2(c, lab(kasaneru(&t, inks, order, x))) + 0.0004 * x.iter().filter(|&&x| x > 0.0).count() as f32;
+        if d < best.0 {
+            best = (d, x);
         }
-        t.rgb(&s)
-    })
+    }
+    Some(std::array::from_fn(|p| lerp(moto[p], best.1[p], k)))
 }
 
 /// 色（Oklab）にいちばん近く摺れる組み合わせ。must の版は必ず使う
@@ -103,6 +137,8 @@ struct BlenderPlan<'a> {
     mats: &'a [Material],
     /// 素材ごとの [明るい所の版, 陰の版]
     set: Vec<[u32; 2]>,
+    /// 薄い地潰しの素材の、版ごとの絵具の量
+    usui: Vec<Option<[f32; N]>>,
     /// 素材ごとの、絵の中の上端と下端（mm）
     span: Vec<(f32, f32)>,
     /// 素材ごとの、自動のぼかし
@@ -127,6 +163,10 @@ impl BlenderPlan<'_> {
         let [a, b] = self.set[m];
         if !self.shadow.get(i).is_some_and(|&s| s && self.mats[m].shade) {
             return (if self.dark[i] { b } else { a }, 0);
+        }
+        // 薄い地潰しの上の影は、紙の白の上と同じに摺る
+        if self.usui[m].is_some_and(|x| x[USU] < 0.5) {
+            return (a | 1 << (USU - 1), USU);
         }
         // 影は、どの色の上にも同じ藍を 1 枚重ねる。下の色が透けるので、影の中でも物が見分けられる。
         // 色版 1 をもう使っている所と、手前へぼかす地面には、濃い色版 4 を薄く付ける
@@ -174,7 +214,10 @@ impl Plan for BlenderPlan<'_> {
         }
         let (a, b) = self.span[m as usize];
         let t = (y - a) / (b - a).max(1e-3);
-        match self.mats[m as usize].bokashi {
+        // 物の裏側の陰は、別の版の組み合わせなので薄くしない
+        let ura = self.mats[m as usize].shade && self.dark[i] && over == 0;
+        let koi = self.usui[m as usize].filter(|_| !ura).map_or(1.0, |x| x[p]);
+        koi * match self.mats[m as usize].bokashi {
             1 => smooth(0.95, 0.0, t) * 0.92 + 0.08,
             2 => smooth(0.05, 1.0, t) * 0.92 + 0.08,
             _ => match self.auto[m as usize] {
@@ -635,10 +678,12 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         let dark = (0..16u32).filter(|&s| s & a == a && l(s) < l(a) - 0.04 && l(s) > c[0] - 0.2);
         dark.min_by(|&x, &y| (l(x) - c[0]).abs().total_cmp(&(l(y) - c[0]).abs())).unwrap_or(s)
     };
-    let mut set: Vec<[u32; 2]> = assign(&iros, &border, &table, iro)
-        .into_iter()
+    let (goal, best): (Vec<[f32; 3]>, Vec<u32>) = assign(&iros, &border, &table, iro).into_iter().unzip();
+    let mut set: Vec<[u32; 2]> = goal
+        .iter()
+        .zip(best)
         .zip(&mats)
-        .map(|((c, a), m)| {
+        .map(|((&c, a), m)| {
             // 陰は、明るい所の版に別の版を重ねたもの。Oklab では、線形で 0.45 倍が 0.766 倍になる
             let base = if m.plates.is_some() { lab(table[a as usize]) } else { c };
             [a, if m.shade { kasane(base.map(|v| v * KAGE.cbrt()), a) } else { a }]
@@ -686,6 +731,19 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             }
         })
         .collect();
+    // 広い面の薄い色は、絵具を薄くして摺る
+    let mut usui: Vec<Option<[f32; N]>> = vec![None; mats.len()];
+    for m in 0..mats.len() {
+        if shiro || iro <= 0.0 || mats[m].plates.is_some() || mats[m].nami.is_some() || auto[m] == Boka::Ground {
+            continue;
+        }
+        if let Some(x) = usuku(set[m][0], goal[m], lab(mats[m].rgb)[0], area[m] / all, &inks, &order) {
+            // 陰は、今までどおりの版で摺る
+            let s = (1..N).filter(|&p| x[p] > 0.0).map(|p| 1 << (p - 1)).sum();
+            set[m] = [s, if mats[m].shade { set[m][1] } else { s }];
+            usui[m] = Some(x);
+        }
+    }
     let ground = (0..mats.len()).filter(|&m| auto[m] == Boka::Ground).map(|m| span[m].0).fold(hmm, f32::min);
 
     let mut kasumi = (u32::MAX - 1, vec![]);
@@ -732,6 +790,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         let no = mats.len() as u32;
         mats.push(Material { rgb: [1.0; 3], plates: Some(0), line: false, shade: false, bokashi: 0, sukeru: 0, horisen: 0, hikaru: 0.0, katana: 0, shitsu: 0, nami: None });
         set.push([0, 0]);
+        usui.push(None);
         span.push((0.0, hmm));
         auto.push(Boka::Off);
         kasumi = (no, vec![false; w * h]);
@@ -876,7 +935,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         return put(&sheet, output, rw, rh, sup);
     }
 
-    let plan = BlenderPlan { v: &v, mat, dark, shadow: shade, bar: &bar, mats: &mats, set, span, auto, boka, ground, sky, line, power, near, kasumi };
+    let plan = BlenderPlan { v: &v, mat, dark, shadow: shade, bar: &bar, mats: &mats, set, usui, span, auto, boka, ground, sky, line, power, near, kasumi };
     let mut blocks = carve(&plan, &strokes, &v, flags & 1 != 0, power);
     for (m, k) in nami.iter().enumerate().filter_map(|(m, k)| Some((m, k.as_ref()?))) {
         let mizu = |i: usize| (plan.mat[i] as usize == m && face[i] != u32::MAX).then(|| sekai(crate::kage::point(&v, i), 1.0));
@@ -1211,6 +1270,29 @@ mod tests {
         face[42] = u32::MAX;
         let (rise, dist) = heikin(&v, &[0; 100], &face, &[0.5; 100], 1)[0];
         assert!((rise - 0.5).abs() < 1e-4 && (dist - 7.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn 広い薄い色の面は薄く摺る() {
+        // 絵具の組「夕」
+        let inks: [Ink; N] = [(0, 1.0), (2, 0.62), (5, 0.95), (13, 0.85), (2, 2.1)].map(|(k, d)| crate::ink::pigment(k, d).unwrap());
+        let order = [KEY, KI, USU, BENI, KOI];
+        let (t, table) = (ToRgb::new(), combos(&inks, &order));
+        let go = |rgb: [f32; 3], wide: f32| {
+            let c = lab(rgb);
+            let s = assign(&[Iro { rgb, area: 1.0, fixed: None }], &HashMap::new(), &table, 1.0)[0].1;
+            usuku(s, c, c[0], wide, &inks, &order).map(|x| gap2(lab(kasaneru(&t, &inks, &order, x)), c).sqrt())
+        };
+        // 薄い青灰色・それより少し濃い青灰色・灰色の壁は、もとの色に近く摺れる
+        for c in [[0.62, 0.70, 0.76], [0.50, 0.60, 0.68], [0.50, 0.50, 0.50]] {
+            assert!(go(c, 0.7).unwrap() < 0.04, "{c:?} {:?}", go(c, 0.7));
+            // 狭い所は、今までどおり
+            assert!(go(c, 0.1).is_none());
+        }
+        // 肌・雪・畳は紙の白のまま。濃い青と朱も、そのまま摺る
+        for c in [[0.95, 0.86, 0.76], [0.90, 0.92, 0.95], [0.72, 0.60, 0.38], [0.13, 0.26, 0.50], [0.72, 0.12, 0.10]] {
+            assert!(go(c, 0.7).is_none(), "{c:?}");
+        }
     }
 
     #[test]
