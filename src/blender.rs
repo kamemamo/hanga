@@ -287,6 +287,17 @@ fn umeru(ato: &[bool], label: &[u32], w: usize, inv: &mut [f32]) {
     }
 }
 
+/// 素材ごとの、上を向いた度合いと距離の平均。すき間の空をまとめた画素は、素材だけがあって奥行きは空のままなので、数えない。
+/// 数えると、すぐ手前の顔も「遠くの山」になってしまう
+fn heikin(v: &View, mat: &[u32], face: &[u32], rise: &[f32], n: usize) -> Vec<(f32, f32)> {
+    let mut sum = vec![(0.0f32, 0.0f32, 0.0f32); n];
+    for i in (0..mat.len()).filter(|&i| mat[i] != u32::MAX && face[i] != u32::MAX) {
+        let s = &mut sum[mat[i] as usize];
+        *s = (s.0 + rise[i], s.1 + v.dist(i), s.2 + 1.0);
+    }
+    sum.iter().map(|s| (s.0 / s.2.max(1.0), s.1 / s.2.max(1.0))).collect()
+}
+
 fn pt(a: &[u32], i: usize) -> V3 {
     v3(f32::from_bits(a[i]), f32::from_bits(a[i + 1]), f32::from_bits(a[i + 2]))
 }
@@ -659,18 +670,11 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     umeru(&ato, &v.label, w, &mut v.inv);
 
     // 自動のぼかし: 上を向いた広い面は地面、遠くの広い物は山とみなす。紙の白で残した地面は、青くなるのでぼかさない
-    let mut sum = vec![(0.0f32, 0.0f32); mats.len()];
-    for i in 0..w * h {
-        if mat[i] != u32::MAX {
-            let s = &mut sum[mat[i] as usize];
-            *s = (s.0 + rise[i], s.1 + v.dist(i));
-        }
-    }
+    let heikin = heikin(&v, &mat, &face, &rise, mats.len());
     let all = hmm * w as f32 / ppm;
     let mut auto: Vec<Boka> = (0..mats.len())
         .map(|m| {
-            let n = (area[m] * ppm * ppm).max(1.0);
-            let (rise, dist) = (sum[m].0 / n, sum[m].1 / n);
+            let (rise, dist) = heikin[m];
             if mats[m].bokashi != 3 || boka <= 0.0 || area[m] < 0.015 * all {
                 Boka::Off
             } else if persp && dist > near * 4.0 && (rise < 0.8 || rise < 0.97 && span[m].0 < hz - 0.03 * hmm) {
@@ -1196,6 +1200,18 @@ fn object_parts(pos: &[u32], tm: &[u32], crease: f32) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn すき間の空は距離の平均に入れない() {
+        // 距離 7 の顔に、まとめられた空が 1 画素だけ混じる
+        let mut v = View::blank(10.0, 10.0, 1.0);
+        v.inv.fill(1.0 / 7.0);
+        v.inv[42] = 0.0;
+        let mut face = vec![0; 100];
+        face[42] = u32::MAX;
+        let (rise, dist) = heikin(&v, &[0; 100], &face, &[0.5; 100], 1)[0];
+        assert!((rise - 0.5).abs() < 1e-4 && (dist - 7.0).abs() < 1e-3);
+    }
 
     #[test]
     fn 小さな粒の跡は後ろの面でつなぐ() {
