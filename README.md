@@ -9,13 +9,13 @@
 | ![雪の石段と朱の鳥居を、藍の夜空に色で摺った絵](docs/ishidan-nishikie.jpg) | ![同じ場面を、真っ黒な板から灯籠の光の当たる所だけを彫って摺った絵](docs/ishidan-shiro.jpg) |
 | ![杉木立の道を行く笠の旅人を、夕焼けの空に色で摺った絵](docs/sugi-nishikie.jpg) | ![同じ場面を、低い日から空へ広がる光の筋と、黒い幹、道に伸びる影で見せた絵](docs/sugi-shiro.jpg) |
 
-左右は同じ Blender の場面を、「作風」と設定だけを替えて摺ったものです（0.19.3）。
+左右は同じ Blender の場面を、「作風」と設定だけを替えて摺ったものです（0.19.4）。
 
 [![白い紙に墨の線、黄土、薄い藍、紅、濃い藍の順に版が重なって海の朝の錦絵ができ、そのまま波が寄せ、帆かけ舟が揺れ、日が昇るアニメ](docs/oki-no-asa.webp)](https://kamemamo.github.io/hanga/oki-no-asa.mp4)
 
 錦絵の短いアニメ「沖の朝」です。版を 1 枚ずつ重ねて絵にし、そのまま動かしました。どのコマも、版と摺りだけで作っています（押すと、大きな動画が開きます）。
 
-**[マニュアル](https://kamemamo.github.io/hanga/)**: 全 66 項目の設定を、値を変えて摺った絵と一緒にまとめています（0.19.3）。
+**[マニュアル](https://kamemamo.github.io/hanga/)**: 全 66 項目の設定を、値を変えて摺った絵と一緒にまとめています（0.19.4）。
 
 **決まり: 画素に色を塗らない。絵は必ず「版」と「摺り」だけで作る。**
 
@@ -27,7 +27,7 @@
 
 ## Blender で使う（Apple Silicon の Mac、Blender 4.2 以降。確かめたのは 5.3.1 だけ）
 
-1. [リリース](https://github.com/kamemamo/hanga/releases)から `hanga-0.19.3.zip` を取る（ソースからは `./addon/build.sh` で `dist/` にできる）
+1. [リリース](https://github.com/kamemamo/hanga/releases)から `hanga-0.19.4.zip` を取る（ソースからは `./addon/build.sh` で `dist/` にできる）
 2. Blender のプリファレンス → エクステンションを入手 → 右上の ∨ → ディスクからインストール で、その zip を選ぶ
 3. レンダープロパティのレンダーエンジンを「Hanga（木版画）」にし、「絵具の色をそのまま出す」を押して、F12
 
