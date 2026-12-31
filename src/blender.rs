@@ -9,7 +9,7 @@ use crate::scene::Stroke;
 use crate::suri::*;
 use crate::view::{Cam, View};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct Rd {
     b: Vec<u8>,
@@ -154,9 +154,42 @@ struct BlenderPlan<'a> {
     near: f32,
     /// 霞の素材の番号と、霞の前に出ている画素。霞がなければ空
     kasumi: (u32, Vec<bool>),
+    /// 輪郭を彫る物と彫らない物が、長く接している面の組（ラベルの小さい順）
+    mizugiwa: HashSet<(u32, u32)>,
 }
 
 impl BlenderPlan<'_> {
+    /// 輪郭を彫る物と彫らない物が接した境目で、a の側が手前か。そうでない境目では None
+    fn sessuru(&self, a: usize, b: usize, da: usize, db: usize) -> Option<bool> {
+        let (v, ma, mb) = (self.v, self.mat[a], self.mat[b]);
+        if ma == mb || [ma, mb].iter().any(|&m| m == u32::MAX || m == self.kasumi.0) || self.mats[ma as usize].line == self.mats[mb as usize].line {
+            return None;
+        }
+        let fall = |i: usize, j: usize| if v.label[i] == v.label[j] { v.inv[i] - v.inv[j] } else { 0.0 };
+        temae(v.inv[a] - v.inv[b], fall(a, da), fall(b, db))
+    }
+
+    /// 長く接している面の組を探す。短い所は線が切れても目に付かず、直すとほかの線の揺らぎまで変わるので、そのままにする
+    fn nagaku_sessuru(&self) -> HashSet<(u32, u32)> {
+        /// この長さ（mm）から
+        const NAGASA: f32 = 20.0;
+        let (v, w, h) = (self.v, self.v.w, self.v.h);
+        let mut n: HashMap<(u32, u32), u32> = HashMap::new();
+        for b in 0..w * h {
+            for (ok, d, saki) in [(b % w > 0, 1, b % w + 1 < w), (b >= w, w, b + w < w * h)] {
+                if !ok || self.mat[b] == self.mat[b - d] {
+                    continue;
+                }
+                let a = b - d;
+                let da = if d == 1 && a % w == 0 || a < d { a } else { a - d };
+                if self.sessuru(a, b, da, if saki { b + d } else { b }).is_some() {
+                    *n.entry((v.label[a].min(v.label[b]), v.label[a].max(v.label[b]))).or_default() += 1;
+                }
+            }
+        }
+        n.into_iter().filter(|x| x.1 as f32 >= NAGASA * v.ppm).map(|x| x.0).collect()
+    }
+
     /// 画素 i を彫る版の組み合わせと、影のために重ねた版（なければ 0）
     fn mask(&self, i: usize) -> (u32, usize) {
         let m = self.mat[i] as usize;
@@ -260,6 +293,11 @@ impl Plan for BlenderPlan<'_> {
         } else {
             front
         };
+        // 水ぎわのように、2 つの面が長く接している所では、画素の刻みで前後が入れ替わる。線が点々に切れないように、傾きで決める
+        let front = match self.sessuru(a, b, da, db) {
+            Some(f) if self.mizugiwa.contains(&(v.label[a].min(v.label[b]), v.label[a].max(v.label[b]))) => if f { ma } else { mb },
+            _ => front,
+        };
         if !has(front) {
             return 0.0;
         }
@@ -297,6 +335,12 @@ pub struct Geometry {
     parts: Option<(f32, Vec<u32>)>,
     /// 光をさえぎる物を探す木（白黒の木版だけで使う）
     ki: Option<crate::shiro::Ki>,
+}
+
+/// 境目で接した 2 つの面が、どちらも奥へ引いているとき、前の面が手前か。そうでない所では None。
+/// gap は前の画素と後の画素の inv の差、a と b は、境目から 1 画素離れるごとに inv が減る量
+fn temae(gap: f32, a: f32, b: f32) -> Option<bool> {
+    (a > 0.0 && b > 0.0 && gap.abs() <= a.max(b)).then_some(a < b)
 }
 
 /// まとめた面の跡 ato の奥行きを、まとめた先の面でつなぐ。奥行きの逆数は、平らな面なら画面の上でまっすぐ変わるので、
@@ -935,7 +979,8 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
         return put(&sheet, output, rw, rh, sup);
     }
 
-    let plan = BlenderPlan { v: &v, mat, dark, shadow: shade, bar: &bar, mats: &mats, set, usui, span, auto, boka, ground, sky, line, power, near, kasumi };
+    let mut plan = BlenderPlan { v: &v, mat, dark, shadow: shade, bar: &bar, mats: &mats, set, usui, span, auto, boka, ground, sky, line, power, near, kasumi, mizugiwa: HashSet::new() };
+    plan.mizugiwa = plan.nagaku_sessuru();
     let mut blocks = carve(&plan, &strokes, &v, flags & 1 != 0, power);
     for (m, k) in nami.iter().enumerate().filter_map(|(m, k)| Some((m, k.as_ref()?))) {
         let mizu = |i: usize| (plan.mat[i] as usize == m && face[i] != u32::MAX).then(|| sekai(crate::kage::point(&v, i), 1.0));
@@ -1293,6 +1338,20 @@ mod tests {
         for c in [[0.95, 0.86, 0.76], [0.90, 0.92, 0.95], [0.72, 0.60, 0.38], [0.13, 0.26, 0.50], [0.72, 0.12, 0.10]] {
             assert!(go(c, 0.7).is_none(), "{c:?}");
         }
+    }
+
+    #[test]
+    fn 接した面の前後は画素の刻みで変わらない() {
+        // 境目が 2 つの画素の間のどこにあっても、ゆるく引く面が手前
+        let (a, b) = (1.5e-5, 2.4e-5);
+        for k in 0..=10 {
+            let u = k as f32 / 10.0;
+            assert_eq!(temae(b * (1.0 - u) - a * u, a, b), Some(true));
+            assert_eq!(temae(a * u - b * (1.0 - u), b, a), Some(false));
+        }
+        // 床に立つ物のように、片方が手前へ出てくる所と、段差のある所は、今までどおり
+        assert_eq!(temae(-1e-5, 0.0, -2e-5), None);
+        assert_eq!(temae(1e-3, a, b), None);
     }
 
     #[test]
