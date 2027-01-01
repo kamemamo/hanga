@@ -15,6 +15,7 @@ import bpy
 import gpu
 import numpy as np
 from bpy.props import BoolProperty, BoolVectorProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper
 from gpu_extras.presets import draw_texture_2d
 
 BIN = os.path.join(os.path.dirname(__file__), "bin", "hanga")
@@ -644,6 +645,8 @@ def polylines(me):
 
 # 「このコマの明暗にそろえる」で描いている間だけリストになり、描いた絵の明暗の基準が入る
 SOROERU = None
+# 「SVG を書き出す」で描いている間だけ、書く先が入る
+SVG = None
 
 
 class HangaRenderEngine(bpy.types.RenderEngine):
@@ -662,7 +665,9 @@ class HangaRenderEngine(bpy.types.RenderEngine):
                 export(depsgraph, w, h, src)
                 ready_bin()
                 cmd = [BIN, "render", src, dst]
-                if scene.hanga.plates_dir and SOROERU is None:
+                if SVG is not None:
+                    cmd = [BIN, "svg", src, dst, SVG]
+                elif scene.hanga.plates_dir and SOROERU is None:
                     cmd.append(bpy.path.abspath(scene.hanga.plates_dir))
                 self.update_stats("", "彫って、摺っています")
                 p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL if SOROERU is None else subprocess.PIPE, stderr=subprocess.PIPE)
@@ -998,6 +1003,45 @@ class HANGA_OT_soroeru(bpy.types.Operator):
         return context.scene.render.engine == "HANGA" and context.scene.hanga.sakufu == "SHIRO" and context.scene.camera is not None
 
 
+class HANGA_OT_svg(bpy.types.Operator, ExportHelper):
+    bl_idname = "hanga.svg"
+    bl_label = "SVG を書き出す"
+    bl_description = "今のコマを彫り、版の輪郭を SVG の図形にして書く。錦絵は版ごとのレイヤーに、白黒は黒い板と白い彫り跡に分かれる。木目や紙の目は入らない"
+
+    filename_ext = ".svg"
+    filter_glob: StringProperty(default="*.svg", options={"HIDDEN"})
+
+    def execute(self, context):
+        global SVG
+        r = context.scene.render
+        path = os.path.abspath(bpy.path.abspath(self.filepath))
+        if os.path.isdir(path) or not os.path.isdir(os.path.dirname(path)):
+            self.report({"ERROR"}, f"ここには書けません: {path}")
+            return {"CANCELLED"}
+        before = os.stat(path).st_mtime_ns if os.path.exists(path) else 0
+        # F12 と同じ道を通して描く。コンポジターのファイル出力と、動画の編集には、触らせない
+        old = r.use_compositing, r.use_sequencer
+        r.use_compositing = r.use_sequencer = False
+        SVG = path
+        try:
+            bpy.ops.render.render(scene=context.scene.name)
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        finally:
+            SVG = None
+            r.use_compositing, r.use_sequencer = old
+        if not os.path.exists(path) or os.stat(path).st_mtime_ns == before:
+            self.report({"ERROR"}, "SVG を書き出せませんでした")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"SVG を書き出しました: {path}")
+        return {"FINISHED"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.render.engine == "HANGA" and context.scene.camera is not None
+
+
 class Panel:
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
@@ -1069,6 +1113,7 @@ class HANGA_PT_hori(Panel, bpy.types.Panel):
             for p in ("kasumi_futosa", "kasumi_oku", "kasumi_katachi"):
                 c.prop(h, p)
         c.prop(h, "plates_dir")
+        c.operator("hanga.svg", icon="EXPORT")
 
 
 class HANGA_PT_kami(Panel, bpy.types.Panel):
@@ -1141,7 +1186,7 @@ class HANGA_PT_object(Panel, bpy.types.Panel):
             c.prop(h, "fukinuki_takasa")
 
 
-CLASSES = (HangaScene, HangaMaterial, HangaObject, HangaRenderEngine, HANGA_OT_color, HANGA_OT_soroeru, HANGA_PT_suri, HANGA_PT_hori, HANGA_PT_kami, HANGA_PT_material, HANGA_PT_object)
+CLASSES = (HangaScene, HangaMaterial, HangaObject, HangaRenderEngine, HANGA_OT_color, HANGA_OT_soroeru, HANGA_OT_svg, HANGA_PT_suri, HANGA_PT_hori, HANGA_PT_kami, HANGA_PT_material, HANGA_PT_object)
 # Blender の標準のパネルのうち、このエンジンでも意味のあるもの
 SHARED = (
     "RENDER_PT_format", "RENDER_PT_frame_range", "RENDER_PT_output", "RENDER_PT_color_management",

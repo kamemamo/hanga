@@ -7,6 +7,7 @@ use crate::ink::*;
 use crate::math::*;
 use crate::scene::Stroke;
 use crate::suri::*;
+use crate::svg::{Kami, Svg};
 use crate::view::{Cam, View};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -408,8 +409,8 @@ fn open(path: &str) -> Result<Rd, String> {
 }
 
 /// F12: 条件と形を続けて書いた 1 つのファイルを描く
-pub fn run(input: &str, output: &str, dir: Option<&str>) -> Result<(), String> {
-    draw(&mut open(input)?, None, output, dir)
+pub fn run(input: &str, output: &str, dir: Option<&str>, svg: Option<&str>) -> Result<(), String> {
+    draw(&mut open(input)?, None, output, dir, svg)
 }
 
 /// プレビュー: 標準入力から 1 行ずつ頼まれて描く。1 行ごとに ok か err を返す
@@ -424,7 +425,7 @@ pub fn serve() {
         let res = match a[..] {
             ["geom", p] => open(p).and_then(|mut r| Geometry::read(&mut r)).map(|g| geo = Some(g)),
             ["draw", c, o] => match geo.as_mut() {
-                Some(g) => open(c).and_then(|mut r| draw(&mut r, Some(g), o, None)),
+                Some(g) => open(c).and_then(|mut r| draw(&mut r, Some(g), o, None, None)),
                 None => Err("形がまだ届いていません".into()),
             },
             _ => Err("知らない頼みです".into()),
@@ -446,7 +447,7 @@ fn looks_down(persp: bool, up: V3, hz: f32, hmm: f32) -> bool {
     if persp { up.z > 0.0 && hz < -0.05 * hmm } else { up.y < -0.2 }
 }
 
-fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>) -> Result<(), String> {
+fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>, svg: Option<&str>) -> Result<(), String> {
     if r.u()? != 0x3147_4e48 {
         return Err("hanga の場面のファイルではありません".into());
     }
@@ -492,8 +493,12 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     }
     let mut inks = [sumi(); N];
     let mut force = [1.0; N];
-    for (k, f) in inks.iter_mut().zip(force.iter_mut()) {
+    // SVG のレイヤーの名前
+    let mut na = NAMES.map(String::from);
+    for (p, (k, f)) in inks.iter_mut().zip(force.iter_mut()).enumerate() {
         let kind = r.u()?;
+        let iro = crate::svg::ENOGU.get(kind as usize).unwrap_or(&"絵具");
+        na[p] = if p == KEY { format!("主版（{iro}の線）") } else { format!("色版 {p}（{iro}）") };
         *k = pigment(kind, r.f()?).ok_or("知らない絵具の番号です")?;
         *f = r.f()?;
     }
@@ -971,6 +976,17 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
             std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
             crate::save_blocks(d, &v, &block)?;
         }
+        if let Some(path) = svg {
+            let t = Touch { zure: 0.0, ..touch };
+            let mut s = Sheet::new(&v, t, margin);
+            let mae = s.rgb8();
+            s.print(&v, &block[0], KEY, &inks[KEY], force[KEY], t);
+            let ato = s.rgb8();
+            let [mae, ato] = [&mae, &ato].map(|rgb| Kami { rgb, w: s.w, m });
+            let mut o = Svg::new(&v, margin, &mae);
+            o.shiro(&block[0].cut, &mae, &ato);
+            o.save(path)?;
+        }
         let mut sheet = Sheet::new(&v, touch, margin);
         sheet.print(&v, &block[0], KEY, &inks[KEY], force[KEY], touch);
         if let Some(d) = dir {
@@ -1026,6 +1042,26 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>)
     if let Some(d) = dir {
         std::fs::create_dir_all(d).map_err(|e| format!("{d}: {e}"))?;
         crate::save_blocks(d, &v, &blocks)?;
+    }
+    if let Some(path) = svg {
+        // 図形の色を測るために、版ずれのない紙へ 1 版ずつ摺る
+        let t = Touch { zure: 0.0, ..touch };
+        let mut s = Sheet::new(&v, t, margin);
+        s.hajiki = 0.9 * power.min(1.0);
+        let mut mae = s.rgb8();
+        let mut o = Svg::new(&v, margin, &Kami { rgb: &mae, w: s.w, m });
+        for &p in &order {
+            s.print(&v, &blocks[p], p, &inks[p], force[p], t);
+            let ato = s.rgb8();
+            let [a, b] = [&mae, &ato].map(|rgb| Kami { rgb, w: s.w, m });
+            if p == KEY {
+                o.omohan(&na[p], &blocks[p].cut, &b);
+            } else {
+                o.irohan(p, &na[p], &blocks[p], &blocks[KEY].cut, &a, &b);
+            }
+            mae = ato;
+        }
+        o.save(path)?;
     }
     let mut sheet = Sheet::new(&v, touch, margin);
     sheet.hajiki = 0.9 * power.min(1.0);

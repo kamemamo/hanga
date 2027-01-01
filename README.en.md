@@ -70,6 +70,7 @@ Hanga's interface is **in Japanese only**. These are the main settings.
 | | 霞 | Bands of drifting mist |
 | | 浮世絵の遠近 | Ukiyo-e perspective: larger foreground, smaller distance, taller mountains |
 | | 版を書き出す先 | Folder for saving the blocks and the printing steps as PNG files |
+| | SVG を書き出す | Export the carved blocks of the current frame as an SVG file |
 | Render > 紙と手ざわり (Paper and texture) | 木目 / ばれん / 紙の目 / 版ずれ | Wood grain / baren marks / paper texture / misregistration |
 | Material > 版（Hanga） | 色から版を選ぶ | Choose the blocks from the material color (color only) |
 | | 輪郭を彫る / 陰の版を重ねる | Carve outlines / overprint a shade block (color only) |
@@ -86,6 +87,7 @@ Hanga's interface is **in Japanese only**. These are the main settings.
 - **Aging.** Splits along the grain, wormholes and crumbled edges, separate for each block.
 - **Black-and-white carving.** There are no grays. Brightness comes only from the width and spacing of the cuts, whose direction follows the shapes and the light. Three kinds of chisel are used.
 - **Waves.** Flowing lines follow the height of the water, with deep indigo in the troughs and bare paper on the crests.
+- **SVG export.** Color prints become one layer per block; black-and-white prints become a black board with each white cut as a shape on top. Wood grain and paper texture are left out.
 - **Picture-making conventions.** Bands of mist, ukiyo-e perspective and removed roofs change the scene itself, so lines and shadows stay consistent.
 
 ## Animation

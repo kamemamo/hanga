@@ -18,6 +18,7 @@ mod nami;
 mod scene;
 mod shiro;
 mod suri;
+mod svg;
 mod view;
 
 use carve::*;
@@ -91,7 +92,15 @@ fn main() {
     // hanga render <場面> <出力> [版を書き出すフォルダ]: Blender のアドオンから使う
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).is_some_and(|s| s == "render") {
-        if let Err(e) = blender::run(&a[2], &a[3], a.get(4).map(|s| s.as_str())) {
+        if let Err(e) = blender::run(&a[2], &a[3], a.get(4).map(|s| s.as_str()), None) {
+            eprintln!("エラー: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // hanga svg <場面> <出力> <書き出す.svg>: 描いて、版の輪郭を SVG にも書く
+    if a.get(1).is_some_and(|s| s == "svg") && a.len() == 5 {
+        if let Err(e) = blender::run(&a[2], &a[3], None, Some(&a[4])) {
             eprintln!("エラー: {e}");
             std::process::exit(1);
         }
