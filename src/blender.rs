@@ -334,8 +334,64 @@ pub struct Geometry {
     strokes: Vec<Vec<V3>>,
     /// 折れ目の角度と、その角度で分けた面
     parts: Option<(f32, Vec<u32>)>,
-    /// 光をさえぎる物を探す木（白黒の木版だけで使う）
-    ki: Option<crate::shiro::Ki>,
+    /// 光をさえぎる物を探す木（白黒の木版だけで使う）と、作ったときに外した雨の三角形
+    ki: Option<(Vec<bool>, crate::shiro::Ki)>,
+}
+
+/// 輪郭を彫らない素材の、まっすぐで細長い小片がばらばらに集まった物は、雨とみなす。長さが太さの何倍からか
+const AME: f32 = 40.0;
+
+/// 面で作った雨を探す。答えは、三角形ごとに雨かどうかと、1 本ごとの両端と太さ
+fn ame(pos: &[u32], to: &[u32], ok: impl Fn(usize) -> bool) -> (Vec<bool>, Vec<(V3, V3, f32)>) {
+    let (mut mask, mut ito) = (vec![false; to.len()], vec![]);
+    let mut a = 0;
+    while a < to.len() {
+        let b = a + to[a..].iter().take_while(|&&t| t == to[a]).count();
+        let of: Vec<usize> = (a..b).filter(|&t| ok(t)).collect();
+        a = b;
+        // 角を共にする三角形を、1 つの小片にまとめる
+        let mut oya: Vec<usize> = (0..of.len()).collect();
+        fn ne(oya: &mut [usize], mut i: usize) -> usize {
+            while oya[i] != i {
+                oya[i] = oya[oya[i]];
+                i = oya[i];
+            }
+            i
+        }
+        let mut kado: HashMap<[u32; 3], usize> = HashMap::new();
+        for (i, &t) in of.iter().enumerate() {
+            for k in 0..3 {
+                let j = *kado.entry(std::array::from_fn(|c| pos[t * 9 + k * 3 + c])).or_insert(i);
+                let (x, y) = (ne(&mut oya, i), ne(&mut oya, j));
+                oya[x] = y;
+            }
+        }
+        let mut kohen: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        for (i, &t) in of.iter().enumerate() {
+            kohen.entry(ne(&mut oya, i)).or_default().push(t);
+        }
+        let hosoi: Vec<(Vec<usize>, (V3, V3, f32))> = kohen
+            .into_values()
+            .filter_map(|ts| {
+                let p: Vec<V3> = ts.iter().flat_map(|&t| (0..3).map(move |k| t * 9 + k * 3)).map(|i| pt(pos, i)).collect();
+                let tooi = |q: V3| p.iter().copied().max_by(|x, y| (*x - q).len().total_cmp(&(*y - q).len())).unwrap();
+                let s = tooi(p[0]);
+                let e = tooi(s);
+                let d = (e - s).unit();
+                let hutosa = 2.0 * p.iter().map(|&q| (q - s - d * (q - s).dot(d)).len()).fold(0.0, f32::max);
+                ((e - s).len() > hutosa * AME).then_some((ts, (s, e, hutosa)))
+            })
+            .collect();
+        // 1 本だけの竿や針金は、雨ではない
+        if hosoi.len() < 8 {
+            continue;
+        }
+        for (ts, i) in hosoi {
+            ts.into_iter().for_each(|t| mask[t] = true);
+            ito.push(i);
+        }
+    }
+    (mask, ito)
 }
 
 /// 境目で接した 2 つの面が、どちらも奥へ引いているとき、前の面が手前か。そうでない所では None。
@@ -551,7 +607,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>,
     if tm.par_iter().any(|&m| m as usize >= mats.len()) {
         return Err("素材の番号が正しくありません".into());
     }
-    let strokes: Vec<Stroke> =
+    let mut strokes: Vec<Stroke> =
         lines.iter().map(|p| Stroke { p: p.iter().map(|&p| move_(p)).collect(), w: 0.30 * line, blue: false, water: false }).collect();
 
     // 線は 0.2 mm ほどなので、小さな絵では細かく彫ってから縮める
@@ -597,6 +653,13 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>,
     // 面がどれだけ上を向いているか
     let mut rise = vec![0.0f32; w * h];
     let push = &push_back(pos, tm, &geo.to, &mats);
+    // 白黒では、面で作った雨も、太さのないカーブと同じ 1 本の線で彫る。面のままだと、灯りをさえぎって太い影を落とし、線は切れ切れになる
+    let (ame, ito) = if shiro && mats.iter().any(|m| !m.line) { ame(pos, &geo.to, |t| !mats[tm[t] as usize].line && mats[tm[t] as usize].hikaru <= 0.0) } else { (vec![false; nt], vec![]) };
+    strokes.extend(ito.iter().map(|&(a, b, d)| {
+        let (a, b) = (move_(a), move_(b));
+        let y = if persp { ((a.y + b.y) * 0.5).max(cam.near) } else { 1.0 };
+        Stroke { p: vec![a, b], w: (d * cam.fx / y / ppm).clamp(0.30 * line, 1.2f32.max(0.30 * line)), blue: false, water: false }
+    }));
     // 先に、写る三角形だけを画面の上に投影しておく
     struct Flat {
         t: u32,
@@ -607,6 +670,7 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>,
     }
     let flats: Vec<Flat> = (0..nt)
         .into_par_iter()
+        .filter(|&t| !ame[t])
         .flat_map_iter(|t| {
             let q: [V3; 3] = std::array::from_fn(|k| move_(pt(pos, t * 9 + k * 3)));
             let n: [(f32, f32); 3] = std::array::from_fn(|k| {
@@ -878,8 +942,11 @@ fn draw(r: &mut Rd, geo: Option<&mut Geometry>, output: &str, dir: Option<&str>,
 
     if shiro {
         use crate::shiro::*;
-        let new = || Ki::new((0..nt).into_par_iter().map(|t| (std::array::from_fn(|k| pt(pos, t * 9 + k * 3)), tm[t])).collect());
-        let ki = if warped.is_some() { &new() } else { geo.ki.get_or_insert_with(new) };
+        let new = || Ki::new((0..nt).into_par_iter().filter(|&t| !ame[t]).map(|t| (std::array::from_fn(|k| pt(pos, t * 9 + k * 3)), tm[t])).collect());
+        if geo.ki.as_ref().is_some_and(|k| k.0 != ame) {
+            geo.ki = None;
+        }
+        let ki = if warped.is_some() { &new() } else { &geo.ki.get_or_insert_with(|| (ame.clone(), new())).1 };
         // カメラの座標から、形の座標へ戻す。vm は向きと位置だけを変える
         let inn = |p: V3, o: f32| {
             let q = v3(p.x - vm[3] * o, p.y - vm[7] * o, p.z - vm[11] * o);
@@ -1340,6 +1407,30 @@ fn object_parts(pos: &[u32], tm: &[u32], crease: f32) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 雨は細長い小片の集まりだけ() {
+        // 長さ l、幅 d のひし形を n 枚
+        let hisi = |n: usize, l: f32, d: f32| -> (Vec<u32>, Vec<u32>) {
+            let pos = (0..n).flat_map(|i| {
+                let x = i as f32;
+                let (a, b, c, e) = ([x, 0.0, 0.0], [x + d / 2.0, 0.0, l / 2.0], [x, 0.0, l], [x - d / 2.0, 0.0, l / 2.0]);
+                [a, b, c, a, c, e].into_iter().flatten().map(f32::to_bits)
+            });
+            (pos.collect(), vec![0; n * 2])
+        };
+        let (pos, to) = hisi(20, 1.0, 0.005);
+        let (mask, ito) = ame(&pos, &to, |_| true);
+        assert!(mask.iter().all(|&m| m) && ito.len() == 20);
+        assert!(ito.iter().all(|i| ((i.0 - i.1).len() - 1.0).abs() < 1e-4 && (i.2 - 0.005).abs() < 1e-4));
+        // 木の葉のような太い小片、数本だけの竿、輪郭を彫る素材は、雨ではない
+        let (pos, to) = hisi(20, 1.0, 0.3);
+        assert!(ame(&pos, &to, |_| true).1.is_empty());
+        let (pos, to) = hisi(3, 1.0, 0.005);
+        assert!(ame(&pos, &to, |_| true).1.is_empty());
+        let (pos, to) = hisi(20, 1.0, 0.005);
+        assert!(ame(&pos, &to, |_| false).1.is_empty());
+    }
 
     #[test]
     fn すき間の空は距離の平均に入れない() {
