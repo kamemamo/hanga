@@ -282,6 +282,9 @@ const SHAMEN: f32 = 0.12;
 /// いくつもの光の向きを混ぜるとき、強い光をどれだけ重くみるか。大きいほど、光の境が急に替わる
 const MAZERU: f32 = 1.5;
 
+/// 手前の物の縁を暗くした分が、線の平均でこれより大きければ、毛とみなす
+const KE: f32 = 0.025;
+
 /// 黒い物どうしが重なる所で、前後に何倍離れていれば、光の来る側の縁を彫って分けるか
 const CHIKAI: f32 = 1.03;
 
@@ -1481,7 +1484,10 @@ pub fn hori(
             // 手前の物を立てるために付けた、縁の細い暗がりだけから、白くさらった所へ伸びる線は、毛が生えたように見えるので、残さない。
             // 光でできた陰から伸びる線は、彫りの味なので残す
             let naka: Vec<usize> = line.iter().filter_map(|p| cell_at(p.0, p.1)).filter(|&g| tone[g] < shiroi(g)).collect();
-            if !ishi && part < KASUMI && masu[g].katana != 3 && naka.iter().filter(|&&g| hikari[g] >= shiroi(g) - 0.02).count() * 10 > naka.len() * 7 {
+            let kurasa = naka.iter().map(|&g| (hikari[g] - tone[g]).max(0.0)).sum::<f32>();
+            // もともと少し暗いだけの広い面の線まで消さないように、縁のために暗くした分も見る
+            let ke = kurasa > KE * naka.len() as f32 && naka.iter().filter(|&&g| hikari[g] >= shiroi(g) - 0.02).count() * 10 > naka.len() * 7;
+            if !ishi && part < KASUMI && masu[g].katana != 3 && ke {
                 continue;
             }
             for p in &line {
