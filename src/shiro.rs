@@ -293,10 +293,8 @@ const CHIISAI: f32 = 12.0;
 
 /// 丸い物とみなす、丸みの半径（紙の上の mm）
 const MARUMI: f32 = 60.0;
-/// 丸い物の陰へ、光をにじませる広さ（紙の上の mm）
-const NIJIMI: f32 = 7.0;
-/// 丸い物を彫る刀の細かさ。粗いと肌が硬く見え、細かすぎると銅版画に見える
-const HADA: f32 = 0.6;
+/// 丸い物の陰を、光の縁からどこまで下げるか。物の差し渡しに対する割合
+const KAGE: f32 = 0.48;
 /// 丸い物として彫り分ける、いちばん小さい広さ（mm²）
 const MARUI: f32 = 100.0;
 
@@ -579,7 +577,7 @@ pub fn hori(
         hoshi = tsuki(&rims, step as f32 / ppm, &hoka, &karappo);
     }
     // 顔や手のように、縦にも横にも丸くふくらんだ、明るい色の物
-    let marui: std::collections::HashSet<u32> = {
+    let marui: std::collections::HashMap<u32, f32> = {
         let v_: Vec<(u32, bool)> = (0..gw * gh)
             .into_par_iter()
             .filter(|&g| key[mid(g)] < KASUMI && !fine(key[mid(g)]))
@@ -612,7 +610,8 @@ pub fn hori(
             *e = (e.0 + k as usize, e.1 + 1);
         }
         // 遠くの人の笠や椀のような小さな物は、丸みを彫り分けるほどの広さがない
-        n.into_iter().filter(|(_, (k, n))| k * 2 > *n && *n as f32 * (step as f32 / ppm).powi(2) > MARUI).map(|(p, _)| p).collect()
+        // 答えは、陰を下げる広さ（紙の上の mm）
+        n.into_iter().filter(|(_, (k, n))| k * 2 > *n).map(|(p, (_, n))| (p, n as f32 * (step as f32 / ppm).powi(2))).filter(|a| a.1 > MARUI).map(|(p, a)| (p, KAGE * a.sqrt())).collect()
     };
     // 升目ごとに、届く光・空の開け具合・紙の上の刀の向き・区切り
     struct Masu {
@@ -748,7 +747,7 @@ pub fn hori(
                     let k = if fine(part) || z.thin { 0.0 } else { smooth(0.18, 0.42, naname) * (1.0 - hosha) };
                     // 光の向きが食い違って決まらない所も、傾いた面なら、水の流れ落ちる向きに頼る
                     // 丸い物は、光の向きに彫って、丸みに沿わせる
-                    let k = if marui.contains(&part) { 0.0 } else if fine(part) || z.thin { k } else { k.max(smooth(0.7, 0.3, soroi) * smooth(0.03, 0.12, naname)) };
+                    let k = if marui.contains_key(&part) { 0.0 } else if fine(part) || z.thin { k } else { k.max(smooth(0.7, 0.3, soroi) * smooth(0.03, 0.12, naname)) };
                     let sita = flat(sita);
                     let sita = if sita.dot(hikari) < 0.0 { -sita } else { sita };
                     let d = hikari * (1.0 - k) + sita * (k / sita.len().max(1e-6));
@@ -963,7 +962,8 @@ pub fn hori(
     };
     // 下描きは光を調べる本数が少なくて明るさがざらつき、白い壁に雨のような線が出るので、多めにならす
     let tone = (0..if set.draft { 3 } else { 1 }).fold(tone, |a, _| blur_in(&a));
-    // 丸い物の陰へは、光をにじませて、中ほどの明るさを作る。そのままだと、陰の縁に同じ長さの歯が並ぶ
+    // 丸い物の肌は、筋で陰を付けると、ひげに見える。筋を入れず、白い面と黒い面だけで彫る。
+    // 光の回り込む所までを白くさらい、陰は、頬の外側やあごの下へ下げる
     let tone = if marui.is_empty() {
         tone
     } else {
@@ -972,26 +972,32 @@ pub fn hori(
             .into_par_iter()
             .map(|g| {
                 let m = &masu[g];
-                // 髪や傘の落とす影は、縁をそのまま残す
-                let k = smooth(0.45, 0.15, m.muku);
-                if !marui.contains(&m.part) || tone[g] >= 0.5 || k <= 0.0 {
-                    return tone[g];
+                let Some(&haba) = marui.get(&m.part) else { return tone[g] };
+                // 光のほうを向いているのに暗いのは、髪や傘の落とす影。縁をそのまま残す
+                let k = smooth(0.62, 0.52, m.muku);
+                if tone[g] >= 0.5 || k <= 0.0 {
+                    return smooth(0.3, 0.5, tone[g]);
                 }
-                // 光の来るほうへ面をたどって、明るい所までの遠さを見る。目鼻の線はまたぐ
+                // 光の来るほうへ面をたどって、明るい所までの遠さを見る。目鼻の線はまたぐ。輪郭のそばではすぐ外へ出るので、左右に振った向きも見る
                 let (x, y) = ((g % gw) as f32, (g / gw) as f32);
-                let tooi = (1..(NIJIMI * 2.0 * mm) as usize).find(|&r| {
-                    let (p, q) = ((x + m.l.0 * r as f32).round(), (y + m.l.1 * r as f32).round());
-                    p >= 0.0 && q >= 0.0 && p < gw as f32 && q < gh as f32 && {
-                        let j = q as usize * gw + p as usize;
-                        masu[j].part == m.part && tone[j] >= 0.5
-                    }
-                });
-                let r = tooi.map_or(f32::MAX, |r| r as f32 / mm / NIJIMI);
-                let mura = lerp(0.6, 1.0, smooth(0.25, 0.75, noise(x / mm * 0.55, y / mm * 0.55, 78)));
-                tone[g].max(0.5 * (-r * r).exp() * k * mura)
+                let tooi = (-3..=3)
+                    .filter_map(|a| {
+                        let (si, co) = (a as f32 * 0.35).sin_cos();
+                        let l = (m.l.0 * co - m.l.1 * si, m.l.0 * si + m.l.1 * co);
+                        (1..((haba + 2.0) * mm) as usize).find(|&r| {
+                            let (p, q) = ((x + l.0 * r as f32).round(), (y + l.1 * r as f32).round());
+                            p >= 0.0 && q >= 0.0 && p < gw as f32 && q < gh as f32 && {
+                                let j = q as usize * gw + p as usize;
+                                masu[j].part == m.part && tone[j] >= 0.5
+                            }
+                        })
+                    })
+                    .min();
+                let r = tooi.map_or(f32::MAX, |r| r as f32 / mm) + (noise(x / mm * 0.25, y / mm * 0.25, 78) - 0.5) * 0.8;
+                smooth(haba + 0.4, haba - 0.4, r) * k
             })
             .collect();
-        blur_in(&t).into_iter().zip(&tone).zip(&masu).map(|((a, &b), m)| if marui.contains(&m.part) { a } else { b }).collect()
+        blur_in(&t).into_iter().zip(&tone).zip(&masu).map(|((a, &b), m)| if marui.contains_key(&m.part) { a } else { b }).collect()
     };
     let large: std::collections::HashSet<u32> = parts.iter().filter(|(_, a)| a.len() > least / 2).map(|(&p, _)| p).collect();
     // 手前の物のすぐ後ろは暗く残して、輪郭線なしで前後を分ける
@@ -1198,7 +1204,7 @@ pub fn hori(
     let size: Vec<f32> = masu
         .iter()
         // 石の突き跡は、近くの物でも大きくしない。大きいと、葉をまぶしたように見える
-        .map(|m| if marui.contains(&m.part) { HADA } else { 1.0 } * KATANA[m.katana].gap * if m.katana == ISHI { 1.0 } else if m.part < KASUMI && v.cam.persp { (half / m.dist.max(1e-6)).powf(0.45 * set.enkin).clamp(0.7, 1.7) } else { 1.0 })
+        .map(|m| KATANA[m.katana].gap * if m.katana == ISHI { 1.0 } else if m.part < KASUMI && v.cam.persp { (half / m.dist.max(1e-6)).powf(0.45 * set.enkin).clamp(0.7, 1.7) } else { 1.0 })
         .collect();
     let gap = |t: f32, g: usize| set.haba * ppm * size[g] * lerp(1.22, 0.96, smooth(0.05, 0.8, t)) * lerp(1.0, 1.25, smooth(0.8, 1.0, t));
     let cell = set.haba * ppm * 1.35 * size.iter().copied().fold(0.5, f32::max);
@@ -1556,7 +1562,7 @@ pub fn hori(
                 if !akarui[n] {
                     soto.set(soto.get() - 1.0);
                 }
-                !(marui.contains(&part) && hikari[n] > 0.93) && (nada[n] > SARAU - 0.05 || shima[n]) && soto.get() >= 0.0 && nokori.get() >= 0.0 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6)
+                (nada[n] > SARAU - 0.05 || shima[n]) && soto.get() >= 0.0 && nokori.get() >= 0.0 && clear(&drawn, r.0, r.1, part, sukima(tone[n], n) * 0.6)
             };
             nobasu(0);
             let mut line: Vec<(f32, f32)> = nagare(q, -1.0, hashi, &ok).into_iter().rev().collect();
@@ -1574,8 +1580,8 @@ pub fn hori(
             let kurasa = naka.iter().map(|&g| (hikari[g] - tone[g]).max(0.0)).sum::<f32>();
             // もともと少し暗いだけの広い面の線まで消さないように、縁のために暗くした分も見る
             let ke = kurasa > KE * naka.len() as f32 && naka.iter().filter(|&&g| hikari[g] >= shiroi(g) - 0.02).count() * 10 > naka.len() * 7;
-            // 丸い物の光の当たる所は、筋を残すと木目やお面に見える。陰の縁から、短く尖って抜ける線だけを残す
-            let ke = ke || marui.contains(&part) && (naka.iter().all(|&g| hikari[g] > 0.72) || naka.iter().map(|&g| masu[g].muku).sum::<f32>() > 0.5 * naka.len() as f32);
+            // 丸い物の肌には、筋を残さない
+            let ke = ke || marui.contains_key(&part);
             // ほとんど真っ白な面では、わずかに暗いだけの所の線も、ぽつんと浮いて毛に見える
             let ke = ke || masshiro.contains(&part) && naka.iter().map(|&g| hikari[g]).sum::<f32>() > 0.92 * naka.len() as f32;
             if !ishi && part < KASUMI && masu[g].katana != 3 && ke {
@@ -1701,6 +1707,10 @@ pub fn hori(
     let tani = |i: usize| {
         let (x, y) = (i % w, i / w);
         if key[i] >= KASUMI || !mieru[i] || fine(key[i]) || bar[i] || x < o + 1 || y < o + 1 || x + o + 1 >= w || y + o + 1 >= h || tone[at(i)] > 0.1 || men(i).is_some_and(|m| zai[m.mat as usize].thin) || kuroi(i).is_none_or(|c| c < 0.45) || !has(i) {
+            return 0.0;
+        }
+        // 片側が白くさらわれていれば、境はもう見えている
+        if marui.contains_key(&key[i]) && [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(x, y)| far(i, x, y) > 0.5) {
             return 0.0;
         }
         let (a, b) = (fukasa(i, o), fukasa(i, o * w));
