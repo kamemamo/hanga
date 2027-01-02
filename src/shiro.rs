@@ -279,6 +279,9 @@ const UMERU: f32 = 0.1;
 /// 傾いた面に付けるまだらの、寝た面に対する強さ
 const SHAMEN: f32 = 0.12;
 
+/// いくつもの光の向きを混ぜるとき、強い光をどれだけ重くみるか。大きいほど、光の境が急に替わる
+const MAZERU: f32 = 1.5;
+
 /// 彫り始めの点を選ぶときの、縁からの遠さ（mm）
 const HERI: f32 = 6.0;
 
@@ -653,15 +656,39 @@ pub fn hori(
             // 面に沿う向きを、紙の上へ写す
             let f = m.g;
             let flat = |q: V3| if fine(part) { q - eye * eye.dot(q) } else { q - f * f.dot(q) };
+            // 刀の向きに効く光と、その重さ。いちばん強い光だけで決めると、灯りの受け持ちが替わる所で、彫り跡が「く」の字に折れる
+            let kiku: Vec<(usize, V3, f32)> = near
+                .iter()
+                .enumerate()
+                .filter(|(_, (d, e))| *e > 0.0 && (gn.dot(*d) > 0.0 || z.thin))
+                .map(|(k, &(d, e))| (k, d, (e / muki.0).powf(MAZERU) - 0.02))
+                .filter(|k| k.2 > 0.0)
+                .collect();
             let hikari = [muki.1.map_or(best.1, |k| k.1), up, v3(1.0, 0.0, 0.0)].into_iter().map(flat).find(|d| d.len() > 0.06).unwrap_or(up).unit();
+            // 向きは裏表を区別しないので、角度を倍にして平均する。soroi は、光の向きのそろい方（1 でみな同じ）
+            let (hikari, soroi) = if kiku.len() > 1 {
+                let yoko = (if fine(part) { eye } else { f }).cross(hikari);
+                let (c, s) = kiku.iter().map(|k| (flat(k.1), k.2)).filter(|k| k.0.len() > 0.06).fold((0.0, 0.0), |a, (d, w)| {
+                    let (x, y) = (d.dot(hikari) / d.len(), d.dot(yoko) / d.len());
+                    (a.0 + w * (x * x - y * y), a.1 + w * 2.0 * x * y)
+                });
+                let t = 0.5 * s.atan2(c);
+                ((hikari * t.cos() + yoko * t.sin()).unit(), c.hypot(s) / kiku.iter().map(|k| k.2).sum::<f32>())
+            } else {
+                (hikari, 1.0)
+            };
             let d = m.a.map(flat).filter(|a| a.len() > 0.2 && !fine(part)).map_or_else(
                 || {
                     // 灯りの近くは、灯りから放射状に彫る。ほかの傾いた面は、水の流れ落ちる向きに彫って、山や屋根の形を見せる
                     let c = &v.cam;
                     let kami = |p: V3| if !c.persp { Some((c.fx * p.x, c.fy * p.z)) } else if p.y > 0.01 { Some((c.fx * p.x / p.y, c.fy * (p.z - c.eye) / p.y)) } else { None };
-                    let hosha = muki.1.filter(|k| li[k.0].kind != 1).and_then(|k| Some((kami(li[k.0].p)?, kami(m.p)?))).map_or(0.0, |(a, b)| smooth(170.0, 100.0, (a.0 - b.0).hypot(a.1 - b.1) / ppm));
+                    let hosha = kiku.iter().filter(|k| li[k.0].kind != 1).filter_map(|k| Some((kami(li[k.0].p)?, kami(m.p)?, k.2))).map(|(a, b, w)| w * smooth(170.0, 100.0, (a.0 - b.0).hypot(a.1 - b.1) / ppm)).sum::<f32>()
+                        / kiku.iter().map(|k| k.2).sum::<f32>().max(1e-9);
                     let sita = up - n * n.dot(up);
-                    let k = if fine(part) || z.thin { 0.0 } else { smooth(0.18, 0.42, sita.len().max((up - gn * gn.dot(up)).len())) * (1.0 - hosha) };
+                    let naname = sita.len().max((up - gn * gn.dot(up)).len());
+                    let k = if fine(part) || z.thin { 0.0 } else { smooth(0.18, 0.42, naname) * (1.0 - hosha) };
+                    // 光の向きが食い違って決まらない所も、傾いた面なら、水の流れ落ちる向きに頼る
+                    let k = if fine(part) || z.thin { k } else { k.max(smooth(0.7, 0.3, soroi) * smooth(0.03, 0.12, naname)) };
                     let sita = flat(sita);
                     let sita = if sita.dot(hikari) < 0.0 { -sita } else { sita };
                     let d = hikari * (1.0 - k) + sita * (k / sita.len().max(1e-6));
