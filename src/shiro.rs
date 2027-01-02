@@ -907,7 +907,8 @@ pub fn hori(
             })
             .collect()
     };
-    let tone = blur_in(&tone);
+    // 下描きは光を調べる本数が少なくて明るさがざらつき、白い壁に雨のような線が出るので、多めにならす
+    let tone = (0..if set.draft { 3 } else { 1 }).fold(tone, |a, _| blur_in(&a));
     let large: std::collections::HashSet<u32> = parts.iter().filter(|(_, a)| a.len() > least / 2).map(|(&p, _)| p).collect();
     // 手前の物のすぐ後ろは暗く残して、輪郭線なしで前後を分ける
     let r = (2.2 * ppm / step as f32).max(1.0);
