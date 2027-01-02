@@ -1816,6 +1816,22 @@ pub fn hori(
             }
         }
     }
+    // 顔の上の目鼻は、境をゆらすと、白目や鼻先のような細い所がつぶれる。まわりがみな明るい肌の所だけは、元の形のとおりに彫る
+    let kao = (!marui.is_empty()).then(|| {
+        let of = |f: &(dyn Fn(usize) -> bool + Sync), r: f32| blur(&(0..w * h).into_par_iter().map(|i| f(i) as u8 as f32).collect::<Vec<_>>(), w, h, (r * ppm).max(0.5));
+        let komakai = |i: usize| key[i] < KASUMI && fine(key[i]);
+        let sen = |i: usize| komakai(i) && kuroi(i).is_none_or(|c| c < 0.45);
+        // 明るい肌の上で、目鼻の線に触れている暗い升目は、線の続きで、陰ではない
+        let soba = |g: usize| {
+            let chikai = |f: &dyn Fn(usize) -> bool| (-2..=2i32).any(|y| (-2..=2i32).any(|x| {
+                let (p, q) = ((g % gw) as i32 + x, (g / gw) as i32 + y);
+                p >= 0 && q >= 0 && p < gw as i32 && q < gh as i32 && f(q as usize * gw + p as usize)
+            }));
+            chikai(&|g| fine(masu[g].part)) && chikai(&|g| marui.contains_key(&masu[g].part) && tone[g] > 0.5)
+        };
+        // 黒い形、そのそば、髪や着物や陰のそば、明るい肌のそば
+        (of(&sen, 0.08), of(&sen, 0.35), of(&|i| !komakai(i) && !(marui.contains_key(&key[i]) && (tone[at(i)] > 0.5 || soba(at(i)))), 0.35), of(&|i| marui.contains_key(&key[i]) && tone[at(i)] > 0.5, 0.35))
+    });
     // 何も彫らずに、すっかりさらう所
     let bare = key.iter().any(|&k| blank(k)).then(|| blur(&key.iter().map(|&k| blank(k) as u8 as f32).collect::<Vec<_>>(), w, h, 0.17 * ppm));
     let mut c: Vec<f32> = (0..w * h)
@@ -1826,6 +1842,11 @@ pub fn hori(
                 c = c.min(1.0 - smooth(0.36, 0.64, b[i]) * (1.0 - keep[i]));
             }
             c = c.min(1.0 - line[i]).max(black[i]).min(1.0 - pale[i]);
+            if let Some((sen, soba, hoka, hada)) = &kao {
+                // 線の太さは、少しだけ変える
+                let hoso = 0.12 * (noise((i % w) as f32 / ppm * 0.5, (i / w) as f32 / ppm * 0.5, 80) - 0.5);
+                c = lerp(c, smooth(0.28 + hoso, 0.56 + hoso, sen[i]), smooth(0.002, 0.02, soba[i]) * smooth(0.02, 0.002, hoka[i]) * smooth(0.02, 0.1, hada[i]));
+            }
             if !set.frame {
                 return c;
             }
