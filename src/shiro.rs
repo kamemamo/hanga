@@ -291,8 +291,9 @@ const CHIKAI: f32 = 1.03;
 /// 黒の中で色の境を彫る物の、見えている広さ（mm²）の下限
 const CHIISAI: f32 = 12.0;
 
-/// 丸い物とみなす、丸みの半径（紙の上の mm）
-const MARUMI: f32 = 60.0;
+/// 丸い物とみなす、丸みの強さ。見えている広さの平方根を、丸みの半径で割ったもの（球で 1.77、顔で 0.86）。
+/// 比で見るので、紙の大きさが変わっても、同じ物は同じ彫り方になる
+const MARUMI: f32 = 0.5;
 /// 丸い物の陰を、光の縁からどこまで下げるか。物の差し渡しに対する割合
 const KAGE: f32 = 0.48;
 /// 丸い物として彫り分ける、いちばん小さい広さ（mm²）
@@ -578,7 +579,7 @@ pub fn hori(
     }
     // 顔や手のように、縦にも横にも丸くふくらんだ、明るい色の物
     let marui: std::collections::HashMap<u32, f32> = {
-        let v_: Vec<(u32, bool)> = (0..gw * gh)
+        let v_: Vec<(u32, f32)> = (0..gw * gh)
             .into_par_iter()
             .filter(|&g| key[mid(g)] < KASUMI && !fine(key[mid(g)]))
             .map(|g| {
@@ -599,19 +600,22 @@ pub fn hori(
                     // 紙の上の 1 mm で、面の向きがどれだけ変わるか。帯締めのような丸い棒を除くため、いちばん曲がりのゆるい向きで見る
                     let (p, q, r) = (b.x - a.x, c.z - e.z, ((b.z - a.z) - (e.x - c.x)) * 0.5);
                     let k = ((p + q) * 0.5 - ((p - q) * 0.5).hypot(r)) / 1.6;
-                    Some(k > 1.0 / MARUMI)
+                    Some(k)
                 };
-                (key[mid(g)], maru().unwrap_or(false))
+                (key[mid(g)], maru().unwrap_or(0.0))
             })
             .collect();
-        let mut n: std::collections::HashMap<u32, (usize, usize)> = Default::default();
+        let mut n: std::collections::HashMap<u32, Vec<f32>> = Default::default();
         for (p, k) in v_ {
-            let e = n.entry(p).or_default();
-            *e = (e.0 + k as usize, e.1 + 1);
+            n.entry(p).or_default().push(k);
         }
         // 遠くの人の笠や椀のような小さな物は、丸みを彫り分けるほどの広さがない
         // 答えは、陰を下げる広さ（紙の上の mm）
-        n.into_iter().filter(|(_, (k, n))| k * 2 > *n).map(|(p, (_, n))| (p, n as f32 * (step as f32 / ppm).powi(2))).filter(|a| a.1 > MARUI).map(|(p, a)| (p, KAGE * a.sqrt())).collect()
+        n.into_iter()
+            .map(|(p, k)| (p, (k.len() as f32).sqrt() * step as f32 / ppm, k))
+            .filter(|(_, haba, k)| haba * haba > MARUI && k.iter().filter(|&&k| k * haba > MARUMI).count() * 2 > k.len())
+            .map(|(p, haba, _)| (p, KAGE * haba))
+            .collect()
     };
     // 升目ごとに、届く光・空の開け具合・紙の上の刀の向き・区切り
     struct Masu {
@@ -634,6 +638,8 @@ pub fn hori(
         katamuki: f32,
         /// 面が、いちばん強い光のほうを、どれだけ向いているか
         muku: f32,
+        /// いちばん強い光が、さえぎられずにどれだけ届くか（0〜1）
+        todoku: f32,
         yama: Option<(f32, f32)>,
     }
     let mut masu: Vec<Masu> = (0..gw * gh)
@@ -649,7 +655,7 @@ pub fn hori(
                 // 日や月があれば、いちばん近いものから放射状に彫る
                 let from = hoshi.iter().map(|c| (x - c.0, y - c.1)).min_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)));
                 let d = from.filter(|d| part == SORA && d.0.hypot(d.1) > 0.1).map_or((1.0 / l, a / l), |d| (d.0 / d.0.hypot(d.1), d.1 / d.0.hypot(d.1)));
-                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d, l: (0.0, 0.0), part: if part < KASUMI { KASUMI } else { part }, katana: 2, dist: 0.0, p: V3::default(), q: V3::default(), chijimi: 1.0, flat: false, katamuki: 0.0, muku: 0.0, yama: None };
+                return Masu { hi: 0.0, glow: 0.0, open: 0.0, d, l: (0.0, 0.0), part: if part < KASUMI { KASUMI } else { part }, katana: 2, dist: 0.0, p: V3::default(), q: V3::default(), chijimi: 1.0, flat: false, katamuki: 0.0, muku: 0.0, todoku: 0.0, yama: None };
             };
             let z = &zai[m.mat as usize];
             let eye = if v.cam.persp { m.p.unit() } else { v3(0.0, 1.0, 0.0) };
@@ -662,14 +668,15 @@ pub fn hori(
             let rnd = |j: u32, k: u32| hash(g as i32, j as i32, k);
             let near: Vec<(V3, f32)> = li.iter().map(|l| l.at(m.p, V3::default())).map(|(d, _, e)| (d, e)).collect();
             let all: f32 = near.iter().map(|l| l.1).sum();
-            let (mut hi, mut best) = (0.0, (0.0, up));
+            let (mut hi, mut best, mut todoku) = (0.0, (0.0, up), 0.0);
             // 刀の向きを決める光: 面の向いている側にあるうちで、いちばん強いもの
             let mut muki: (f32, Option<(usize, V3)>) = (0.0, None);
             for (k, l) in li.iter().enumerate() {
                 let (d0, e0) = near[k];
                 // 刀の向きは、影の中でも、いちばん強い光から決める
-                if e0 > best.0 {
-                    best = (e0, d0);
+                let ichiban = e0 > best.0;
+                if ichiban {
+                    (best, todoku) = ((e0, d0), 0.0);
                 }
                 if e0 > muki.0 && (gn.dot(d0) > 0.0 || z.thin) {
                     muki = (e0, Some((k, d0)));
@@ -677,7 +684,7 @@ pub fn hori(
                 if e0 <= all * 0.004 {
                     continue;
                 }
-                let (mut s, mut n_, mut same) = (0.0, 0, (f32::MAX, f32::MIN));
+                let (mut s, mut n_, mut same, mut tooru) = (0.0, 0, (f32::MAX, f32::MIN), 0.0);
                 for j in 0..nl {
                     // はじめの数本がみな同じなら、影の縁ではないので、そこでやめる
                     if j == 3 && same.1 - same.0 < 0.01 {
@@ -692,6 +699,7 @@ pub fn hori(
                         let k = ki.pass(o, inn(d, 0.0), far, &thin);
                         same = (same.0.min(k), same.1.max(k));
                         s += c * e * k;
+                        tooru += k;
                     } else if c < 0.0 && z.thin {
                         // 障子紙は、裏からの光でも明るい
                         let k = ki.pass(back, inn(d, 0.0), far, &thin);
@@ -700,6 +708,9 @@ pub fn hori(
                     }
                 }
                 hi += s / n_ as f32;
+                if ichiban {
+                    todoku = tooru / n_ as f32;
+                }
             }
             let mut open = 0.0;
             for j in 0..na {
@@ -772,7 +783,7 @@ pub fn hori(
                 ((s.0 / l, s.1 / l), l / c_.fx / if c_.persp { m.p.y.max(1e-6) } else { 1.0 })
             };
             let (d_, chijimi) = kami(d);
-            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: d_, l: kami(best.1).0, part, katana, dist: v.dist(i), p: world(m.p, 1.0), q: world(d, 0.0), chijimi, flat: !z.thin && z.hikaru <= 0.0 && !fine(part) && !matches!(katana, HA | HARI), katamuki: (up - gn * gn.dot(up)).len(), muku: n.dot(best.1), yama: m.yama }
+            Masu { hi: hi * c, glow: z.hikaru, open: open / na as f32 * c, d: d_, l: kami(best.1).0, part, katana, dist: v.dist(i), p: world(m.p, 1.0), q: world(d, 0.0), chijimi, flat: !z.thin && z.hikaru <= 0.0 && !fine(part) && !matches!(katana, HA | HARI), katamuki: (up - gn * gn.dot(up)).len(), muku: n.dot(best.1), todoku, yama: m.yama }
         })
         .collect();
 
@@ -974,7 +985,9 @@ pub fn hori(
                 let m = &masu[g];
                 let Some(&haba) = marui.get(&m.part) else { return tone[g] };
                 // 光のほうを向いているのに暗いのは、髪や傘の落とす影。縁をそのまま残す
-                let k = smooth(0.62, 0.52, m.muku);
+                // 光がそのまま届いていて、斜めに受けるぶん暗いだけの所は、影ではない
+                let todoku = near(g, 2).filter(|&(_, j)| masu[j].part == m.part).map(|(_, j)| masu[j].todoku).fold(1.0, f32::min);
+                let k = smooth(0.62, 0.52, m.muku).max(smooth(0.8, 1.0, todoku));
                 if tone[g] >= 0.5 || k <= 0.0 {
                     return smooth(0.3, 0.5, tone[g]);
                 }
