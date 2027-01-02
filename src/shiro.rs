@@ -288,6 +288,12 @@ const KE: f32 = 0.025;
 /// 黒い物どうしが重なる所で、前後に何倍離れていれば、光の来る側の縁を彫って分けるか
 const CHIKAI: f32 = 1.03;
 
+/// 黒の中で色の境を彫る物の、見えている広さ（mm²）の下限
+const CHIISAI: f32 = 12.0;
+
+/// 陰の中で彫る谷の、浅い側と深い側の境（面の折れる角度）
+const TANI: (f32, f32) = (0.25, 0.7);
+
 /// 彫り始めの点を選ぶときの、縁からの遠さ（mm）
 const HERI: f32 = 6.0;
 
@@ -1431,6 +1437,8 @@ pub fn hori(
 
     // 手前の物の縁を暗くする前の明るさ
     let hikari: Vec<f32> = (0..4).fold(moto.clone(), |a, _| blur_in(&a)).iter().zip(&shizumi).map(|(t, k)| t * k).collect();
+    // ほとんどが真っ白にさらわれる、壁のように立った面。屋根のような斜めの面では、残した線が傾きを見せるので、数えない
+    let masshiro: std::collections::HashSet<u32> = parts.iter().filter(|(_, a)| a.iter().map(|&g| masu[g].katamuki).sum::<f32>() > 0.8 * a.len() as f32 && rank(a.iter().map(|&g| hikari[g]).collect(), 0.3) >= 0.97).map(|(&p, _)| p).collect();
     // さらった所に残す、細い山
     let mut yama = vec![0.0f32; w * h];
     let sukima = |t: f32, g: usize| set.haba * ppm * size[g] * lerp(0.95, 2.3, ((t - SARAU) / (1.0 - SARAU)).clamp(0.0, 1.0));
@@ -1488,6 +1496,8 @@ pub fn hori(
             let kurasa = naka.iter().map(|&g| (hikari[g] - tone[g]).max(0.0)).sum::<f32>();
             // もともと少し暗いだけの広い面の線まで消さないように、縁のために暗くした分も見る
             let ke = kurasa > KE * naka.len() as f32 && naka.iter().filter(|&&g| hikari[g] >= shiroi(g) - 0.02).count() * 10 > naka.len() * 7;
+            // ほとんど真っ白な面では、わずかに暗いだけの所の線も、ぽつんと浮いて毛に見える
+            let ke = ke || masshiro.contains(&part) && naka.iter().map(|&g| hikari[g]).sum::<f32>() > 0.92 * naka.len() as f32;
             if !ishi && part < KASUMI && masu[g].katana != 3 && ke {
                 continue;
             }
@@ -1539,10 +1549,89 @@ pub fn hori(
         tone[at(y as usize * w + x as usize)]
     };
     let has = |i: usize| men(i).is_none_or(|m| zai[m.mat as usize].line);
+    // 首と髪のように、明るい色の物と黒い物が、陰の中で 1 つの黒につながる所は、境を細く彫る。答えは、黒いほうの物
+    let kuroi = |i: usize| men(i).map(|m| zai[m.mat as usize].rgb).map(|c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]);
+    // 首のしわのような小さな物は、切れ端だけが彫られて、ごみに見えるので数えない。見えているひと続きの広さ（mm²）で決める
+    let mieru: Vec<bool> = {
+        let (mut o, mut mita, mut a) = (vec![false; w * h], vec![false; w * h], vec![]);
+        for s in 0..w * h {
+            if std::mem::replace(&mut mita[s], true) {
+                continue;
+            }
+            a.clear();
+            a.push(s);
+            let mut k = 0;
+            while k < a.len() {
+                let (i, x, y) = (a[k], a[k] % w, a[k] / w);
+                for (ok, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < w, i + 1), (y > 0, i.wrapping_sub(w)), (y + 1 < h, i + w)] {
+                    if ok && !mita[j] && key[j] == key[s] {
+                        mita[j] = true;
+                        a.push(j);
+                    }
+                }
+                k += 1;
+            }
+            if a.len() as f32 > CHIISAI * ppm * ppm {
+                a.iter().for_each(|&i| o[i] = true);
+            }
+        }
+        o
+    };
+    let iro_sakai = |i: usize, j: usize| {
+        let front = key[if v.inv[i] >= v.inv[j] { i } else { j }];
+        let (a, b) = kuroi(i).zip(kuroi(j))?;
+        (key[i] != key[j] && front < KASUMI && !fine(front) && [i, j].iter().all(|&i| mieru[i]) && a.max(b) > 0.45 && a.min(b) < 0.08).then(|| key[if a < b { i } else { j }])
+    };
+    // 髪の筋のような細かい物が境を横切る所でも、線を切らない。切れると、ミシン目のような点線になる
+    let sakai_chikai = |i: usize, j: usize| {
+        let me = match (fine(key[i]), fine(key[j])) {
+            (true, false) => j,
+            (false, true) => i,
+            _ => return false,
+        };
+        let (r, x, y) = ((0.7 * ppm) as i32, (i % w) as i32, (i / w) as i32);
+        kuroi(me).is_some_and(|c| c < 0.08)
+            && (-r..=r).flat_map(|b| (-r..=r).map(move |a| (x + a, y + b))).any(|(p, q)| {
+                let k = (q * w as i32 + p) as usize;
+                p >= 0 && q >= 0 && p + 1 < w as i32 && q + 1 < h as i32 && [k + 1, k + w].iter().any(|&l| iro_sakai(k, l) == Some(key[me]))
+            })
+    };
+    // あごと首のように、1 つの物の中で面が谷に折れる所。明るい色の物が陰で黒くなると、形が消えるので、谷の底を細く彫る。
+    // 障子のような透ける紙は、桟のわきに出るので除く。答えは、谷の両側の面が折れる角度。
+    // 奥行きの差で見ると、浅い角度で見た傘の、わずかな折り目まで拾う。谷に沿って描いた線や髪の筋のような小さな物は、またいで、向こうの同じ面と比べる
+    let o = ((0.3 * ppm) as usize).max(1);
+    let fukasa = |i: usize, d: usize| {
+        // 両側へ何点か見て、いちばんゆるい傾きをとる。細い筋が盛り上がっているだけなら、その向こうに平らな面がある
+        let katamuki = |f: &dyn Fn(usize) -> Option<usize>| {
+            let mut a: Option<f32> = None;
+            let mut toi = 0;
+            for m in 1..=6 {
+                let Some(j) = f(m * d).filter(|&j| j < w * h && key[j] < KASUMI && (key[j] == key[i] || !mieru[j])) else { break };
+                if key[j] == key[i] {
+                    let k = (v.dist(i) - v.dist(j)) / m as f32;
+                    (a, toi) = (Some(a.map_or(k, |a| a.min(k))), m);
+                }
+            }
+            // 物の境の画素は、隣の物の高さを引きずっているので、同じ面が続いている所だけを見る
+            a.filter(|_| toi >= 3)
+        };
+        let mm = v.cam.fx / o as f32 / if v.cam.persp { v.dist(i).max(1e-6) } else { 1.0 };
+        katamuki(&|n| i.checked_sub(n)).zip(katamuki(&|n| Some(i + n))).map(|(a, b)| (a * mm, b * mm)).map_or(0.0, |(a, b)| a.atan() + b.atan())
+    };
+    let tani = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        if key[i] >= KASUMI || !mieru[i] || fine(key[i]) || bar[i] || x < o + 1 || y < o + 1 || x + o + 1 >= w || y + o + 1 >= h || tone[at(i)] > 0.1 || men(i).is_some_and(|m| zai[m.mat as usize].thin) || kuroi(i).is_none_or(|c| c < 0.45) || !has(i) {
+            return 0.0;
+        }
+        let (a, b) = (fukasa(i, o), fukasa(i, o * w));
+        let (k, d, e) = if a > b { (a, o, 1) } else { (b, o * w, w) };
+        // 底だけを残す
+        if k >= fukasa(i - e, d) && k > fukasa(i + e, d) { smooth(TANI.0, TANI.1, k) } else { 0.0 }
+    };
     let edge: Vec<(f32, f32)> = (0..w * h)
         .into_par_iter()
         .map(|i| {
-            let mut o = (0.0f32, 0.0f32);
+            let mut o = (0.0f32, 1.7 * smooth(0.0, 0.4, set.taihi) * tani(i) * lerp(0.3, 1.2, smooth(0.12, 0.65, noise((i % w) as f32 / ppm * 0.16, (i / w) as f32 / ppm * 0.16, 77))));
             for (ok, j, dx, dy) in [(i % w + 1 < w, i + 1, 1, 0), (i / w + 1 < h, i + w, 0, 1)] {
                 if !ok || key[i] == key[j] || bar[i] || bar[j] || !has(if v.inv[i] >= v.inv[j] { i } else { j }) {
                     continue;
@@ -1567,6 +1656,8 @@ pub fn hori(
                     } else {
                         0.0
                     };
+                    let wakeru = iro_sakai(i, j).is_some() || sakai_chikai(i, j);
+                    let shape = if wakeru { shape.max(1.7 * smooth(0.0, 0.4, set.taihi)) } else { shape };
                     o.1 = smooth(0.0, 0.10, m).max(shape) * lerp(0.3, 1.2, smooth(0.12, 0.65, noise((i % w) as f32 / ppm * 0.16, (i / w) as f32 / ppm * 0.16, 77)));
                 }
             }
