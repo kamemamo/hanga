@@ -10,7 +10,7 @@ Hanga (版画, "print") is a renderer that does not aim for realism. It turns a 
 | ![Snowy stone steps and a vermilion shrine gate under an indigo night sky, printed in color](docs/ishidan-nishikie.jpg) | ![The same scene from one black block, with only the parts lit by the lanterns carved away](docs/ishidan-shiro.jpg) |
 | ![A traveler in a straw hat on a road through cedars, against a sunset sky, printed in color](docs/sugi-nishikie.jpg) | ![The same scene shown by rays spreading from a low sun, black trunks and long shadows on the road](docs/sugi-shiro.jpg) |
 
-Each row is the same Blender scene. Only the style and settings differ (version 0.20.3).
+Each row is the same Blender scene. Only the style and settings differ (version 0.20.4).
 
 [![Animation of a morning at sea: the blocks are printed one after another on white paper, then the waves roll in, the sailboats rock and the sun rises](docs/oki-no-asa.webp)](https://kamemamo.github.io/hanga/oki-no-asa.mp4)
 
@@ -33,7 +33,7 @@ The [manual](https://kamemamo.github.io/hanga/) shows all 66 settings with pictu
 
 You need an Apple Silicon Mac and Blender 4.2 or later. It has been tested only on Blender 5.3.1.
 
-1. Download `hanga-0.20.3.zip` from [Releases](https://github.com/kamemamo/hanga/releases). To build it from source, run `./addon/build.sh`; the zip goes into `dist/`.
+1. Download `hanga-0.20.4.zip` from [Releases](https://github.com/kamemamo/hanga/releases). To build it from source, run `./addon/build.sh`; the zip goes into `dist/`.
 2. In Blender, open **Edit > Preferences > Get Extensions**, open the menu at the top right, choose **Install from Disk**, and pick the zip.
 3. In the render properties, set the render engine to **Hanga（木版画）**, press **絵具の色をそのまま出す** ("show the pigment colors as they are"), and press F12.
 
@@ -41,7 +41,7 @@ The Rendered viewport works too. It shows a rough draft while you move and a fin
 
 - Shade and shadows follow the first Sun light. Without one, the light comes from the upper left of the camera.
 - Curves with no thickness become ink lines directly, which is useful for power lines or rain. In the black-and-white style, rain modeled as long thin faces is cut as the same kind of line and casts no shadow, as long as "Carve outlines" is off for its material.
-- In the black-and-white style, large, bright, rounded things such as faces are cut as plain areas of white and black, without shading lines. Eyes, noses, and mouths on them keep their original shapes (since 0.20.3).
+- In the black-and-white style, large, bright, rounded things such as faces are cut as plain areas of white and black, without shading lines. Eyes, noses, and mouths on them keep their original shapes (since 0.20.3; 0.20.4 fixes faces falling back to shading lines on large paper).
 - Materials normally pick the closest of 16 block combinations by themselves. You can turn this off and choose the blocks by hand.
 
 ## Panel names
