@@ -282,6 +282,9 @@ const SHAMEN: f32 = 0.12;
 /// いくつもの光の向きを混ぜるとき、強い光をどれだけ重くみるか。大きいほど、光の境が急に替わる
 const MAZERU: f32 = 1.5;
 
+/// 黒い物どうしが重なる所で、前後に何倍離れていれば、光の来る側の縁を彫って分けるか
+const CHIKAI: f32 = 1.03;
+
 /// 彫り始めの点を選ぶときの、縁からの遠さ（mm）
 const HERI: f32 = 6.0;
 
@@ -1033,6 +1036,8 @@ pub fn hori(
     } else {
         tone
     };
+    // 遠近で暗くした割合
+    let shizumi: Vec<f32> = tone.iter().zip(&usumae).map(|(t, m)| (t / m.max(1e-3)).min(1.0)).collect();
     // 明るい所に落ちる細い影は、山を太らせて彫るとはしごのように途切れるので、彫らずに黒い形のまま残す
     let hiroku = {
         let (mut s, mut a) = (vec![0.0f32; gw * gh], vec![0.0f32; gw * gh]);
@@ -1420,6 +1425,8 @@ pub fn hori(
         utsusu(&mut white, &line, &wd, part);
     }
 
+    // 手前の物の縁を暗くする前の明るさ
+    let hikari: Vec<f32> = (0..4).fold(moto.clone(), |a, _| blur_in(&a)).iter().zip(&shizumi).map(|(t, k)| t * k).collect();
     // さらった所に残す、細い山
     let mut yama = vec![0.0f32; w * h];
     let sukima = |t: f32, g: usize| set.haba * ppm * size[g] * lerp(0.95, 2.3, ((t - SARAU) / (1.0 - SARAU)).clamp(0.0, 1.0));
@@ -1469,6 +1476,12 @@ pub fn hori(
             line.extend(nagare(q, 1.0, hashi, &ok));
             let n = line.len();
             if (n as f32) * st < if ishi { 0.6 } else { 2.6 } * unit.min(1.0) * size[g] * ppm {
+                continue;
+            }
+            // 手前の物を立てるために付けた、縁の細い暗がりだけから、白くさらった所へ伸びる線は、毛が生えたように見えるので、残さない。
+            // 光でできた陰から伸びる線は、彫りの味なので残す
+            let naka: Vec<usize> = line.iter().filter_map(|p| cell_at(p.0, p.1)).filter(|&g| tone[g] < shiroi(g)).collect();
+            if !ishi && part < KASUMI && masu[g].katana != 3 && naka.iter().filter(|&&g| hikari[g] >= shiroi(g) - 0.02).count() * 10 > naka.len() * 7 {
                 continue;
             }
             for p in &line {
@@ -1537,11 +1550,13 @@ pub fn hori(
                     // 光のまったく届かない所でも、前後の離れた物の形は、細い線で示す
                     let (a, b) = (v.inv[i].min(v.inv[j]), v.inv[i].max(v.inv[j]));
                     let front = key[if v.inv[i] >= v.inv[j] { i } else { j }];
-                    let shape = if v.cam.persp && b > a * 1.25 && front < KASUMI && !fine(front) {
+                    // 髪と傘のように、前後が近い物どうしは、光の来る側の縁だけを彫る
+                    let hanare = if v.cam.persp { b / a.max(1e-9) } else { 1.0 };
+                    let shape = if hanare > CHIKAI && front < KASUMI && !fine(front) {
                         // 光の来る側の縁は太く、反対の側は細くかすれさせる。同じ太さでは、図面の線に見える
                         let (e, s) = (at(if v.inv[i] >= v.inv[j] { i } else { j }), if v.inv[i] >= v.inv[j] { 1.0 } else { -1.0 });
                         let c = (dx as f32 * masu[e].l.0 + dy as f32 * masu[e].l.1) * s;
-                        smooth(0.0, 0.4, set.taihi) * lerp(0.62, 2.6, smooth(-0.35, 0.9, c))
+                        smooth(0.0, 0.4, set.taihi) * lerp(0.62, 2.6, smooth(-0.35, 0.9, c)) * if hanare > 1.25 { 1.0 } else { smooth(0.0, 0.5, c) }
                     } else {
                         0.0
                     };
@@ -1574,11 +1589,23 @@ pub fn hori(
             let own = mean(&|g| is_bar[g]);
             // 角を刃の分だけ丸める
             let m = blur(&bar.iter().map(|&b| b as u8 as f32).collect::<Vec<_>>(), w, h, (0.10 * ppm).max(0.5));
+            // 自分も後ろも真っ黒な細い物は、傘の骨のように、形だけを細い白い線で見せる。障子の桟のように、明るい所にもかかる素材は、
+            // 黒い線と白い線が混ざるので、黒いままにする
+            let mut ura: std::collections::HashMap<u32, (f32, f32)> = Default::default();
+            for g in (0..gw * gh).filter(|&g| bar[mid(g)]) {
+                if let Some(m) = men(mid(g)) {
+                    let e = ura.entry(m.mat).or_default();
+                    *e = (e.0 + back[g], e.1 + 1.0);
+                }
+            }
+            // 骨の集まる所では、線どうしがくっついて白い塊になるので、間を空ける
+            let komi = blur(&bar.iter().map(|&b| b as u8 as f32).collect::<Vec<_>>(), w, h, 0.7 * ppm);
             black.par_iter_mut().zip(pale.par_iter_mut()).enumerate().filter(|(i, _)| m[*i] > 0.0).for_each(|(i, (b, p))| {
                 let g = at(i);
                 *b = smooth(0.30, 0.60, m[i]);
-                if back[g] < 0.4 && own[g] > 0.04 {
-                    let k = lerp(0.72, 0.36, smooth(0.0, 0.6, own[g]));
+                let kurai = own[g] <= 0.04;
+                if back[g] < 0.4 && !(kurai && men(i).and_then(|m| ura.get(&m.mat)).is_none_or(|u| u.0 > 0.06 * u.1)) {
+                    let k = if kurai { lerp(0.72, 1.3, smooth(0.75, 0.92, komi[i])) } else { lerp(0.72, 0.36, smooth(0.0, 0.6, own[g])) };
                     *p = smooth(k - 0.12, k + 0.12, m[i]);
                 }
             });
