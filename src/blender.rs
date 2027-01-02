@@ -370,7 +370,8 @@ fn ame(pos: &[u32], to: &[u32], ok: impl Fn(usize) -> bool) -> (Vec<bool>, Vec<(
         for (i, &t) in of.iter().enumerate() {
             kohen.entry(ne(&mut oya, i)).or_default().push(t);
         }
-        let hosoi: Vec<(Vec<usize>, (V3, V3, f32))> = kohen
+        let kazu = kohen.len();
+        let mut hosoi: Vec<(Vec<usize>, (V3, V3, f32))> = kohen
             .into_values()
             .filter_map(|ts| {
                 let p: Vec<V3> = ts.iter().flat_map(|&t| (0..3).map(move |k| t * 9 + k * 3)).map(|i| pt(pos, i)).collect();
@@ -379,12 +380,17 @@ fn ame(pos: &[u32], to: &[u32], ok: impl Fn(usize) -> bool) -> (Vec<bool>, Vec<(
                 let e = tooi(s);
                 let d = (e - s).unit();
                 let hutosa = 2.0 * p.iter().map(|&q| (q - s - d * (q - s).dot(d)).len()).fold(0.0, f32::max);
-                ((e - s).len() > hutosa * AME).then_some((ts, (s, e, hutosa)))
+                ((e - s).len() > hutosa * AME * 0.5).then_some((ts, (s, e, hutosa)))
             })
             .collect();
         // 1 本だけの竿や針金は、雨ではない
-        if hosoi.len() < 8 {
+        let nagai = |(s, e, hutosa): &(V3, V3, f32)| (*e - *s).len() > hutosa * AME;
+        if hosoi.iter().filter(|h| nagai(&h.1)).count() < 8 {
             continue;
+        }
+        // 長さのばらつく雨では、短めの粒だけが影を落として混ざらないように、ほとんどが半分の長さを超える物なら、まとめて雨とみなす
+        if hosoi.len() * 10 < kazu * 9 {
+            hosoi.retain(|h| nagai(&h.1));
         }
         for (ts, i) in hosoi {
             ts.into_iter().for_each(|t| mask[t] = true);
@@ -1423,6 +1429,14 @@ mod tests {
         let (mask, ito) = ame(&pos, &to, |_| true);
         assert!(mask.iter().all(|&m| m) && ito.len() == 20);
         assert!(ito.iter().all(|i| ((i.0 - i.1).len() - 1.0).abs() < 1e-4 && (i.2 - 0.005).abs() < 1e-4));
+        // 長さのばらつく雨は、短めの粒もまとめて雨とみなす。太い小片の混ざる物では、細長い粒だけ
+        let maze = |d: f32| {
+            let mut pos = hisi(10, 1.0, 0.02).0;
+            // 角が重なると 1 つの小片にまとまるので、横へずらす
+            pos.extend(hisi(20, 1.0, d).0.chunks(3).flat_map(|p| [(f32::from_bits(p[0]) + 100.0).to_bits(), p[1], p[2]]));
+            ame(&pos, &[0; 60], |_| true).1.len()
+        };
+        assert!(maze(0.04) == 30 && maze(0.3) == 10);
         // 木の葉のような太い小片、数本だけの竿、輪郭を彫る素材は、雨ではない
         let (pos, to) = hisi(20, 1.0, 0.3);
         assert!(ame(&pos, &to, |_| true).1.is_empty());
